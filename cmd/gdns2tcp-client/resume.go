@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -150,14 +151,53 @@ func pruneResumeCacheForLocked(root string, maxBytes int64, ttl time.Duration, r
 	if total > maxBytes {
 		return fmt.Errorf("resume cache quota unavailable: need %d bytes, limit %d", total, maxBytes)
 	}
+	// Orphan per-entry locks (audit M1b.2 / F-3): a completed download
+	// unlinks its <dir>.lock while holding the flock and a crashed one
+	// leaves the flock to the kernel - but a lock whose resume dir is gone
+	// and whose age exceeds the TTL has no live owner. Remove it only when
+	// the flock is acquirable: a held lock means some process still uses
+	// the file (per-inode mutual exclusion intact) and skipping is always
+	// safe. Shape-checked against the 16-hex resume id so unrelated
+	// *.lock files in a user-chosen -cache-dir are never touched.
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".lock") || name == ".quota.lock" {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".lock")
+		if len(id) != 16 || !isResumeID(id) {
+			continue
+		}
+		info, statErr := entry.Info()
+		if statErr != nil || now.Sub(info.ModTime()) <= ttl {
+			continue
+		}
+		if _, dirErr := os.Stat(filepath.Join(root, id)); dirErr == nil {
+			continue // live resume entry owns this lock
+		}
+		lockPath := filepath.Join(root, name)
+		lock, lockErr := acquireResumeFileLock(lockPath, true)
+		if lockErr != nil {
+			continue // held: a live process still uses it
+		}
+		_ = os.Remove(lockPath)
+		_ = lock.release()
+	}
 	return nil
 }
 
 func removeResumeCacheDir(path string) bool {
-	lock, err := acquireResumeFileLock(path+".lock", true)
+	lockPath := path + ".lock"
+	lock, err := acquireResumeFileLock(lockPath, true)
 	if err != nil {
 		return false
 	}
+	// Unlink while holding (see resumeCache.releaseLock for the ordering
+	// rationale): the dir is gone, this lock has no future owner.
+	_ = os.Remove(lockPath)
 	defer lock.release()
 	return os.RemoveAll(path) == nil
 }
@@ -448,6 +488,18 @@ func (c *resumeCache) releaseLock() error {
 	if c.lock == nil {
 		return nil
 	}
+	// Hygiene (audit M1b.2 / F-3): unlink the per-entry lock file while we
+	// still hold its flock. Order matters: unlinking AFTER release would
+	// let a blocking acquirer that already parked on this inode proceed on
+	// an unlinked lock while a third process locks the fresh path - two
+	// holders, mutual exclusion broken. Unlink-while-holding is safe
+	// because acquireResumeFileLock re-verifies the locked inode against
+	// the path before returning (resume_lock_unix.go): a waiter parked on
+	// the old inode re-stats, sees the mismatch, and retries onto the
+	// fresh file. Best-effort: a failed unlink just leaves the lock for
+	// the orphan-lock prune pass. The shared .quota.lock is never
+	// unlinked here - every entry relies on its continued existence.
+	_ = os.Remove(c.lockPath)
 	err := c.lock.release()
 	c.lock = nil
 	return err
@@ -536,4 +588,20 @@ func writeAtAllFile(path string, data []byte, offset int64) error {
 		return err
 	}
 	return closeErr
+}
+
+// isResumeID reports whether value matches the 16-lowercase-hex shape of
+// the resume entry id newResumeCache derives from (domain|filename).
+func isResumeID(value string) bool {
+	if len(value) != 16 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
 }

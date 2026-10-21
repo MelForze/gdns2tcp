@@ -10,7 +10,7 @@ on:
     branches: [ "main" ]
 
 jobs:
-  build:
+  linux:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -21,7 +21,7 @@ jobs:
         go-version-file: go.mod
 
     - name: Build
-      run: go build ./cmd/gdns2tcp ./cmd/gdns2tcp-client
+      run: go build ./cmd/gdns2tcp ./cmd/gdns2tcp-client ./cmd/gdns2tcp-client-proxy
 
     - name: Vet
       run: go vet ./...
@@ -37,3 +37,250 @@ jobs:
 
     - name: Coverage
       run: make cover-check
+
+  macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+
+    - name: Build
+      run: go build ./...
+
+    - name: Vet
+      run: go vet ./...
+
+    - name: Test
+      run: go test -race ./...
+
+    # Real-macOS runtime coverage the original audit could not exercise
+    # (Addendum 4): live server + Go client file transfer, then the reverse
+    # SOCKS5 tunnel with the agent running on macOS.
+    - name: E2E smoke on macOS (file transfer + reverse SOCKS5)
+      run: |
+        set -euo pipefail
+        go build -o /tmp/gd4/gdserver ./cmd/gdns2tcp
+        go build -o /tmp/gd4/gdclient ./cmd/gdns2tcp-client
+        go build -o /tmp/gd4/gdagent ./cmd/gdns2tcp-client-proxy
+        mkdir -p /tmp/gd4/data /tmp/gd4/dl /tmp/gd4/clients
+        /tmp/gd4/gdserver -d files.example.com -p ci-pass -l 127.0.0.1 -port 15353 \
+          -data-dir /tmp/gd4/data -clients-dir /tmp/gd4/clients \
+          -allow-proxy -socks-listen 127.0.0.1:19050 > /tmp/gd4/server.log 2>&1 &
+        sleep 1
+        head -c 1048576 /dev/urandom > /tmp/gd4/f.bin
+        /tmp/gd4/gdclient -d files.example.com -p ci-pass -ds 127.0.0.1 -dp 15353 \
+          -upload /tmp/gd4/f.bin > /tmp/gd4/up.log 2>&1
+        /tmp/gd4/gdclient -d files.example.com -p ci-pass -ds 127.0.0.1 -dp 15353 \
+          -no-resume -download f.bin -out /tmp/gd4/dl/f.out > /tmp/gd4/dn.log 2>&1
+        [ "$(shasum -a 256 /tmp/gd4/f.bin | awk '{print $1}')" = "$(shasum -a 256 /tmp/gd4/dl/f.out | awk '{print $1}')" ]
+        echo "macOS file transfer: SHA256 match"
+
+        /tmp/gd4/gdagent -d files.example.com -p ci-pass -ds 127.0.0.1 -dp 15353 \
+          > /tmp/gd4/agent.log 2>&1 &
+        ok=0
+        for i in $(seq 1 30); do nc -z 127.0.0.1 19050 && ok=1 && break; sleep 1; done
+        [ "$ok" = 1 ]
+        python3 - <<'PY' &
+        import socket
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 18080))
+        srv.listen(8)
+        # Echo once and close: curl then sees EOF and exits cleanly instead
+        # of hanging until --max-time on a connection the echo target never
+        # closes.
+        c, _ = srv.accept()
+        with c:
+            data = c.recv(65536)
+            c.sendall(data)
+        PY
+        sleep 1
+        # The echo target replies with the raw posted bytes (not valid HTTP),
+        # so curl needs --http0.9 to accept the response body.
+        printf 'gdns2tcp-macos-socks-smoke' | curl -sS --http0.9 --max-time 30 \
+          --socks5-hostname 127.0.0.1:19050 -X POST --data-binary @- \
+          http://127.0.0.1:18080/ > /tmp/gd4/echo.out
+        grep -q 'gdns2tcp-macos-socks-smoke' /tmp/gd4/echo.out
+        echo "macOS reverse SOCKS5 smoke: byte-exact echo through the tunnel"
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+
+    - name: Build
+      run: go build ./...
+
+    - name: Vet
+      run: go vet ./...
+
+    # Plain test run: the race detector on windows needs CGO + mingw and is
+    # disproportionately slow; -race is enforced by the linux and macos jobs.
+    - name: Test
+      run: go test ./...
+
+    # Real-Windows runtime coverage (Addendum 4): live server + the Go client
+    # and the PS1 client (raw-socket transport) doing an upload/download SHA
+    # round trip against 127.0.0.1:15353.
+    - name: E2E smoke on Windows (Go client + PS1 raw-socket path)
+      run: |
+        $ErrorActionPreference = 'Stop'
+        go build -o gdserver.exe ./cmd/gdns2tcp
+        go build -o gdclient.exe ./cmd/gdns2tcp-client
+        $data = Join-Path $env:RUNNER_TEMP 'gd-data'
+        $dl   = Join-Path $env:RUNNER_TEMP 'gd-dl'
+        New-Item -ItemType Directory -Force -Path $data, $dl | Out-Null
+        $srv = Start-Process -FilePath .\gdserver.exe -PassThru -WindowStyle Hidden -ArgumentList @(
+          '-d','files.example.com','-p','ci-pass','-l','127.0.0.1','-port','15353',
+          '-data-dir',$data,'-clients-dir',(Join-Path $env:RUNNER_TEMP 'gd-clients'))
+        try {
+          $f   = Join-Path $env:RUNNER_TEMP 'f.bin'
+          $out = Join-Path $dl 'f.out'
+          $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+          $buf = New-Object byte[] 1048576
+          $rng.GetBytes($buf)
+          [IO.File]::WriteAllBytes($f, $buf)
+
+          & .\gdclient.exe -d files.example.com -p ci-pass -ds 127.0.0.1 -dp 15353 `
+            -upload $f 2>&1 | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0) { throw "Go client upload failed" }
+          & .\gdclient.exe -d files.example.com -p ci-pass -ds 127.0.0.1 -dp 15353 `
+            -no-resume -download f.bin -out $out 2>&1 | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0) { throw "Go client download failed" }
+          $h1 = (Get-FileHash -Algorithm SHA256 $f).Hash
+          $h2 = (Get-FileHash -Algorithm SHA256 $out).Hash
+          if ($h1 -ne $h2) { throw "Go client SHA mismatch: $h1 vs $h2" }
+          Write-Host "Windows Go client E2E: SHA256 match"
+
+          pwsh -NoProfile -File scripts/gdns2tcp-client.ps1 `
+            -Domain files.example.com -Pass ci-pass -Mode Test `
+            -DnsServer 127.0.0.1 -DnsPort 15353
+          if ($LASTEXITCODE -ne 0) { throw "PS1 test mode failed" }
+          $psInput = Join-Path $env:RUNNER_TEMP 'f-ps1.bin'
+          Copy-Item $f $psInput
+          pwsh -NoProfile -File scripts/gdns2tcp-client.ps1 `
+            -Domain files.example.com -Pass ci-pass -Mode Upload `
+            -InFile $psInput -DnsServer 127.0.0.1 -DnsPort 15353
+          if ($LASTEXITCODE -ne 0) { throw "PS1 upload failed" }
+          $psOut = Join-Path $dl 'f-ps1.out'
+          pwsh -NoProfile -File scripts/gdns2tcp-client.ps1 `
+            -Domain files.example.com -Pass ci-pass -Mode Download `
+            -Filename f-ps1.bin -OutFile $psOut -DnsServer 127.0.0.1 -DnsPort 15353
+          if ($LASTEXITCODE -ne 0) { throw "PS1 download failed" }
+          $h3 = (Get-FileHash -Algorithm SHA256 $psOut).Hash
+          if ($h1 -ne $h3) { throw "PS1 SHA mismatch: $h1 vs $h3" }
+          Write-Host "Windows PS1 (raw-socket path) E2E: SHA256 match"
+        }
+        finally {
+          if ($srv -and -not $srv.HasExited) { $srv.Kill() }
+        }
+
+    # The audit's "requires real Windows" item: this runner IS real Windows,
+    # so the WinDNS dnsapi!DnsQuery path (PS1 with no -DnsServer, port 53) is
+    # exercised by pointing the OS DNS client at a local gdns2tcp server.
+    # Environment-dependent on hosted runners (port 53 availability, NIC
+    # naming), hence continue-on-error; a failure still prints the evidence.
+    - name: WinDNS dnsapi!DnsQuery experiment (PS1 system resolver path)
+      continue-on-error: true
+      run: |
+        $ErrorActionPreference = 'Continue'
+        $data = Join-Path $env:RUNNER_TEMP 'gd-data53'
+        New-Item -ItemType Directory -Force -Path $data | Out-Null
+        $srv = Start-Process -FilePath .\gdserver.exe -PassThru -WindowStyle Hidden -ArgumentList @(
+          '-d','files.example.com','-p','ci-pass','-l','127.0.0.1','-port','53',
+          '-data-dir',$data,'-clients-dir',(Join-Path $env:RUNNER_TEMP 'gd-clients'))
+        Start-Sleep -Seconds 1
+        $nic = Get-NetAdapter | Where-Object Status -eq 'Up' | Select-Object -First 1
+        Write-Host "Using NIC: $($nic.Name)"
+        Set-DnsClientServerAddress -InterfaceAlias $nic.Name -ServerAddresses 127.0.0.1
+        try {
+          Clear-DnsClientCache -ErrorAction SilentlyContinue
+          pwsh -NoProfile -File scripts/gdns2tcp-client.ps1 `
+            -Domain files.example.com -Pass ci-pass -Mode Test
+          Write-Host "WinDNS test-mode exit: $LASTEXITCODE"
+          Clear-DnsClientCache -ErrorAction SilentlyContinue
+          pwsh -NoProfile -File scripts/gdns2tcp-client.ps1 `
+            -Domain files.example.com -Pass ci-pass -Mode List
+          Write-Host "WinDNS list-mode exit: $LASTEXITCODE"
+        }
+        finally {
+          Set-DnsClientServerAddress -InterfaceAlias $nic.Name -ResetServerAddresses
+          if ($srv -and -not $srv.HasExited) { $srv.Kill() }
+        }
+
+  # Closes the audit's "public recursive resolver path / EDNS >4 KiB" item in
+  # CI: unbound (a real recursive resolver implementation) forwards the test
+  # zone to the authoritative server and the Go client transfers through it.
+  # Measured boundary (Addendum 4): unbound caps UDP replies to clients at
+  # max-udp-size (1232 by default) regardless of edns-buffer-size, so big
+  # batches need max-udp-size: 4096 or -batch 1/-tcp; batch 32 (~8.6 KiB)
+  # never fits and the client's fixed 4096-byte UDP read buffer makes the
+  # >4 KiB direct-UDP case fail as "truncated RDATA" (no TC bit).
+  linux-resolver:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+
+    - name: Install unbound (real recursive resolver)
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq unbound
+
+    - name: Configure stub zone for the test domain
+      run: |
+        sudo tee /etc/unbound/unbound.conf.d/gdns2tcp.conf > /dev/null <<'EOF'
+        server:
+            do-not-query-localhost: no
+            domain-insecure: "files.example.com"
+            edns-buffer-size: 4096
+            max-udp-size: 4096
+        stub-zone:
+            name: "files.example.com"
+            stub-addr: 127.0.0.1@15353
+        forward-zone:
+            name: "."
+            forward-addr: 1.1.1.1
+        EOF
+        sudo unbound-checkconf
+        sudo systemctl restart unbound
+        systemctl is-active unbound
+
+    - name: E2E through the recursive resolver (upload + big-EDNS UDP download + SHA)
+      run: |
+        go build -o /tmp/gdserver ./cmd/gdns2tcp
+        go build -o /tmp/gdclient ./cmd/gdns2tcp-client
+        mkdir -p /tmp/gd-data /tmp/gd-dl /tmp/gd-clients
+        /tmp/gdserver -d files.example.com -p ci-pass -l 127.0.0.1 -port 15353 \
+          -data-dir /tmp/gd-data -clients-dir /tmp/gd-clients > /tmp/gd-server.log 2>&1 &
+        sleep 1
+        head -c 1048576 /dev/urandom > /tmp/gd-f.bin
+        /tmp/gdclient -d files.example.com -p ci-pass -ds 127.0.0.1 -dp 53 \
+          -upload /tmp/gd-f.bin > /dev/null
+        /tmp/gdclient -d files.example.com -p ci-pass -ds 127.0.0.1 -dp 53 \
+          -no-resume -batch 12 -download gd-f.bin -out /tmp/gd-dl/f.out > /dev/null
+        [ "$(sha256sum /tmp/gd-f.bin | awk '{print $1}')" = "$(sha256sum /tmp/gd-dl/f.out | awk '{print $1}')" ]
+        echo "recursive-UDP batch-12 (3.25 KiB EDNS replies): SHA256 match"
+
+    - name: E2E TCP through the recursive resolver (documented fallback)
+      run: |
+        /tmp/gdclient -d files.example.com -p ci-pass -ds 127.0.0.1 -dp 53 \
+          -no-resume -tcp -batch 14 -download gd-f.bin -out /tmp/gd-dl/f-tcp.out > /dev/null
+        [ "$(sha256sum /tmp/gd-f.bin | awk '{print $1}')" = "$(sha256sum /tmp/gd-dl/f-tcp.out | awk '{print $1}')" ]
+        echo "recursive-TCP batch-14: SHA256 match"

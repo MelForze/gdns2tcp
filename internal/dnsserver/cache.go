@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gdns2tcp/internal/codec"
@@ -125,15 +126,26 @@ func (s *Server) loadDownloadCache() error {
 }
 
 func hashFile(path string) (int64, string, error) {
+	return hashFileLimit(path, math.MaxInt64)
+}
+
+func hashFileLimit(path string, maxBytes int64) (int64, string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	n, err := io.CopyBuffer(h, f, make([]byte, 64*1024))
+	limit := maxBytes
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	n, err := io.CopyBuffer(h, io.LimitReader(f, limit), make([]byte, 64*1024))
 	if err != nil {
 		return 0, "", err
+	}
+	if n > maxBytes {
+		return 0, "", fmt.Errorf("source exceeds configured download limit")
 	}
 	return n, hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -242,6 +254,7 @@ func (s *Server) prepareDownloadCache(path string, info os.FileInfo, now time.Ti
 	}
 	build := &downloadCacheBuild{done: make(chan struct{})}
 	s.downloadCacheBuilds[path] = build
+	hasCache := len(s.downloadCache) > 0
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -251,6 +264,31 @@ func (s *Server) prepareDownloadCache(path string, info os.FileInfo, now time.Ti
 		close(build.done)
 		s.mu.Unlock()
 	}()
+
+	// Validate content before allocating snapshot/build space. Empty-cache
+	// cold starts skip this read; misses still derive their final key from
+	// the private snapshot, not from this possibly changing source file.
+	if hasCache {
+		_, digest, err := hashFileLimit(path, s.maxDownloadBytes)
+		if err != nil {
+			return "", downloadCacheEntry{}, err
+		}
+		key := downloadCacheKey(path, digest)
+		s.mu.Lock()
+		entry, ok := s.downloadCache[key]
+		if ok && (now.Before(entry.expires) || entry.active > 0) {
+			entry.active++
+			entry.lastAccess = now
+			entry.expires = now.Add(s.cacheTTL)
+			entry.lastMetaSave = now
+			s.downloadCache[key] = entry
+			s.touchCacheLocked(key)
+			s.mu.Unlock()
+			_ = s.saveCacheMeta(entry, key)
+			return key, entry, nil
+		}
+		s.mu.Unlock()
+	}
 
 	reservation := cacheBuildReservation(info.Size())
 	s.mu.Lock()
@@ -459,6 +497,18 @@ func (s *Server) readCacheChunk(key string, index int, now time.Time) (string, e
 	return chunks[0], nil
 }
 
+// cacheScratchMaxChunks bounds the pooled scratch buffer for batch reads.
+// The client's batch flag documents a 1-32 chunk contract; 64 leaves
+// headroom, and larger batches fall back to a direct allocation.
+const cacheScratchMaxChunks = 64
+
+// cacheScratchPool recycles the contiguous-read scratch buffers used by
+// readCacheChunks. Stores *[]byte (staticcheck SA6002): a direct []byte
+// value allocates a header copy on every Get/Put.
+var cacheScratchPool = sync.Pool{
+	New: func() any { b := make([]byte, cacheScratchMaxChunks*codec.TXTChunkSize); return &b },
+}
+
 func (s *Server) readCacheChunks(key string, from, end int, now time.Time) ([]string, error) {
 	s.mu.Lock()
 	entry, ok := s.downloadCache[key]
@@ -488,22 +538,46 @@ func (s *Server) readCacheChunks(key string, from, end int, now time.Time) ([]st
 		}
 		defer f.Close()
 	}
-	buf := make([]byte, codec.TXTChunkSize)
+	// One contiguous ReadAt per batch replaces one pread per chunk: the
+	// spool is written contiguously by buildDownloadCache, so a batch of 14
+	// drops from 14 preads to 1 (optimization audit OPT-005). Chunk payloads
+	// are still copied out as strings exactly as before.
+	total := (end - from) * codec.TXTChunkSize
+	var scratch []byte
+	var putScratch func()
+	if total <= cacheScratchMaxChunks*codec.TXTChunkSize {
+		bp := cacheScratchPool.Get().(*[]byte)
+		scratch = *bp
+		putScratch = func() { cacheScratchPool.Put(bp) }
+	} else {
+		scratch = make([]byte, total)
+	}
+	n, readErr := f.ReadAt(scratch[:total], int64(from)*int64(codec.TXTChunkSize))
+	if readErr != nil && readErr != io.EOF {
+		if putScratch != nil {
+			putScratch()
+		}
+		return nil, readErr
+	}
 	out := make([]string, 0, end-from)
+	pos := 0
 	for index := from; index < end; index++ {
 		offset := int64(index * codec.TXTChunkSize)
-		length := int64(codec.TXTChunkSize)
-		if remaining := entry.encodedSize - offset; remaining < length {
-			length = remaining
+		length := codec.TXTChunkSize
+		if remaining := entry.encodedSize - offset; remaining < int64(length) {
+			length = int(remaining)
 		}
-		n, readErr := f.ReadAt(buf[:length], offset)
-		if readErr != nil && readErr != io.EOF {
-			return nil, readErr
-		}
-		if int64(n) != length {
+		if pos+length > n {
+			if putScratch != nil {
+				putScratch()
+			}
 			return nil, io.ErrUnexpectedEOF
 		}
-		out = append(out, string(buf[:n]))
+		out = append(out, string(scratch[pos:pos+length]))
+		pos += length
+	}
+	if putScratch != nil {
+		putScratch()
 	}
 	return out, nil
 }
@@ -550,7 +624,16 @@ func (s *Server) evictDownloadCacheLocked(now time.Time) {
 			s.removeCacheLocked(key, entry)
 		}
 	}
-	for s.downloadCacheBytes > s.cacheMaxBytes && s.downloadCacheOrder.Len() > 0 {
+	// Bounded pass (audit F-6): active fronts move to the back, so
+	// examining at most the initial queue length covers every entry
+	// exactly once. A pass with no removal means every remaining entry
+	// is active - identical outcome to the previous per-front full-map
+	// all-active scan (O(n) under quota pressure, O(n^2) when all
+	// entries are active) but O(queue) per call and drift-proof: a
+	// plain examination cap cannot spin, unlike a derived counter that
+	// any direct entry.active mutation would desynchronize.
+	examined := 0
+	for queueLen := s.downloadCacheOrder.Len(); s.downloadCacheBytes > s.cacheMaxBytes && s.downloadCacheOrder.Len() > 0 && examined < queueLen; examined++ {
 		front := s.downloadCacheOrder.Front()
 		key := front.Value.(string)
 		entry, ok := s.downloadCache[key]
@@ -561,16 +644,6 @@ func (s *Server) evictDownloadCacheLocked(now time.Time) {
 		}
 		if entry.active > 0 {
 			s.downloadCacheOrder.MoveToBack(front)
-			allActive := true
-			for _, candidate := range s.downloadCache {
-				if candidate.active == 0 {
-					allActive = false
-					break
-				}
-			}
-			if allActive {
-				break
-			}
 			continue
 		}
 		s.removeCacheLocked(key, entry)

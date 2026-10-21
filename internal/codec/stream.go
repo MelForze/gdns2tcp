@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // EncodeDNSFile writes the unpadded DNS payload representation of src to dst
@@ -165,6 +167,85 @@ func DecompressFileLimit(src, dst string, maxBytes int64) (int64, error) {
 		w = &limitWriter{w: out, remain: maxBytes}
 	}
 	n, err := io.CopyBuffer(w, zr, make([]byte, 64*1024))
+	if err != nil {
+		return 0, err
+	}
+	if err := out.Close(); err != nil {
+		return 0, err
+	}
+	failed = false
+	return n, nil
+}
+
+// CompressFileZstd is the zstd counterpart of CompressFile.  zstd is the
+// proxy tunnel's codec (klauspost/compress, already in the dependency tree)
+// and compresses faster with a better ratio than gzip; transfers negotiate
+// it via the EnCoDiNgZstd probe so old servers/clients keep gzip.
+func CompressFileZstd(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	failed := true
+	defer func() {
+		_ = out.Close()
+		if failed {
+			_ = os.Remove(dst)
+		}
+	}()
+	zw, err := zstd.NewWriter(out, zstd.WithEncoderLevel(zstd.SpeedBetterCompression))
+	if err != nil {
+		return fmt.Errorf("zstd writer: %w", err)
+	}
+	if _, err := io.CopyBuffer(zw, in, make([]byte, 64*1024)); err != nil {
+		_ = zw.Close()
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		return fmt.Errorf("zstd close: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	failed = false
+	return nil
+}
+
+// DecompressFileLimitZstd mirrors DecompressFileLimit for zstd streams: if
+// maxBytes > 0 the decompressed output is rejected once it would exceed the
+// configured upload-size policy.
+func DecompressFileLimitZstd(src, dst string, maxBytes int64) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	zr, err := zstd.NewReader(in)
+	if err != nil {
+		return 0, fmt.Errorf("zstd reader: %w", err)
+	}
+	defer zr.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	failed := true
+	defer func() {
+		_ = out.Close()
+		if failed {
+			_ = os.Remove(dst)
+		}
+	}()
+	var w io.Writer = out
+	if maxBytes > 0 {
+		w = &limitWriter{w: out, remain: maxBytes}
+	}
+	n, err := io.CopyBuffer(w, zr.IOReadCloser(), make([]byte, 64*1024))
 	if err != nil {
 		return 0, err
 	}

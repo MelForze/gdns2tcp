@@ -121,11 +121,13 @@ type reverseConn struct {
 	responseCache map[uint64]*cachedProxyResponse
 	// outbound holds server->agent chunks until the agent acknowledges the
 	// highest contiguous sequence it has written to the local target.
-	outbound              map[uint64]outboundProxyResponse
-	outboundPlainBytes    int
-	outboundReservedBytes int
-	outboundInFlight      int
-	readAck               uint64
+	outbound               map[uint64]outboundProxyResponse
+	outboundPlainBytes     int
+	outboundReservedBytes  int
+	outboundInFlight       int
+	readAck                uint64
+	lastPayloadTime        atomic.Int64
+	operatorWritesInFlight atomic.Int32
 
 	// Anti-replay window for read-side commands (aread/aclose).  A 64-bit
 	// bitmap was smaller but rejected valid replies with the UDP worker count
@@ -134,6 +136,15 @@ type reverseConn struct {
 	nonceFloor        uint64
 	nonceSeen         map[uint64]struct{}
 	noncePruneCounter int
+
+	// responseOrder is the insertion-order FIFO behind responseCache
+	// (audit OPT-008): eviction pops the oldest nonces instead of scanning
+	// the whole map. Nonces are monotonic per direction, so the queue front
+	// is always the oldest insertion. Fresh in-flight entries are re-queued
+	// at the back; the temporary overflow is bounded by the in-flight count
+	// (longPollWindow), and consumed/retried nonces are skipped for free.
+	responseOrder     []uint64
+	responseOrderHead int
 
 	// readWaiters fans the "new operator bytes" signal out to every
 	// long-poll axchg/aread that's currently parked. reversePumpOperator
@@ -145,6 +156,15 @@ type reverseConn struct {
 	lastAxchgTime    time.Time
 	axchgHadData     bool
 	adaptivePollWind time.Duration
+
+	// tunnelEnd is closed exactly once when the tunnel ends (agentClosed
+	// marked by reverseCloseConn). reverseAwaitAgentClose parks on it
+	// after the operator half-closes its write side, keeping the SOCKS
+	// socket open for the remaining target→operator bytes. Lazily
+	// created under rc.mu so reverseConn zero values (and direct test
+	// construction) keep working.
+	tunnelEnd     chan struct{}
+	tunnelEndOnce sync.Once
 }
 
 type cachedProxyResponse struct {
@@ -154,6 +174,12 @@ type cachedProxyResponse struct {
 	readHead    string
 	readSeq     uint64
 	expires     time.Time
+	// segments retains a full aread response (audit F-4). aread does not
+	// keep its drained chunk in outbound like axchg does, so the only way
+	// a duplicate-nonce retry can get a byte-identical answer is to cache
+	// the segment list itself. nil means the axchg header+outbound
+	// materialization path below.
+	segments []string
 }
 
 type outboundProxyResponse struct {
@@ -245,11 +271,15 @@ func (rc *reverseConn) drainContiguousWritesLocked(maxBatch int) net.Buffers {
 		batch = append(batch, data)
 		rc.seqAgentIn = next
 	}
+	if len(batch) > 0 {
+		rc.operatorWritesInFlight.Add(1)
+	}
 	return batch
 }
 
 // commitOperatorWrite runs the actual writev on the operator socket. Caller
-// must already hold rc.writeMu (acquired before releasing rc.mu — see the
+// must reserve a nonempty batch via drainContiguousWritesLocked and hold
+// rc.writeMu (acquired before releasing rc.mu — see the
 // drain-then-write pattern in applyAxchgWrite and proxyAgentWrite). The
 // rc.mu → rc.writeMu locking order keeps two concurrent drains from
 // reordering bytes on the operator socket: whoever grabbed writeMu first
@@ -259,6 +289,7 @@ func (rc *reverseConn) drainContiguousWritesLocked(maxBatch int) net.Buffers {
 // truncated relative to seqAgentIn and unrecoverable; we surface it as an
 // error so the caller tears the tunnel down.
 func (rc *reverseConn) commitOperatorWrite(batch net.Buffers) error {
+	defer rc.operatorWritesInFlight.Add(-1)
 	want := int64(0)
 	for _, b := range batch {
 		want += int64(len(b))
@@ -272,6 +303,7 @@ func (rc *reverseConn) commitOperatorWrite(batch net.Buffers) error {
 	if n != want {
 		return fmt.Errorf("short writev: wrote %d of %d", n, want)
 	}
+	rc.lastPayloadTime.Store(time.Now().UnixNano())
 	return nil
 }
 
@@ -351,7 +383,14 @@ func (rc *reverseConn) acceptNonce(n uint64) bool {
 	}
 	rc.nonceSeen[n] = struct{}{}
 	rc.noncePruneCounter++
-	if rc.noncePruneCounter >= noncePruneBatch && len(rc.nonceSeen) > nonceReplayWindow {
+	// Rebuild only once the set has grown to twice the replay window
+	// (audit OPT-008): the previous every-512-nonces rebuild copied a
+	// ~65K-entry map ~166K times per second on the bulk path and forced a
+	// fresh multi-megabyte map allocation every ~0.4 s (constant GC
+	// pauses). Retaining up to 2×window entries is strictly more
+	// conservative for replay rejection and amortizes the rebuild over
+	// 128× more accepts.
+	if rc.noncePruneCounter >= noncePruneBatch && len(rc.nonceSeen) > 2*nonceReplayWindow {
 		rc.noncePruneCounter = 0
 		cutoff := rc.nonceFloor - nonceReplayWindow
 		fresh := make(map[uint64]struct{}, len(rc.nonceSeen))
@@ -400,52 +439,104 @@ func (rc *reverseConn) beginResponse(nonce uint64, now time.Time) (cached []stri
 		}
 	}
 	if len(rc.responseCache) >= maxProxyResponseCache {
-		// Keep the map bounded even under a broken resolver continually
-		// assigning fresh nonces.  Expired entries are preferred; otherwise
-		// any completed entry is safe to evict because the agent retries
-		// quickly and still has read ACK based recovery.
-		for key, entry := range rc.responseCache {
-			if entry.ready && now.After(entry.expires) {
-				delete(rc.responseCache, key)
-				break
-			}
-		}
-		if len(rc.responseCache) >= maxProxyResponseCache {
-			for key, entry := range rc.responseCache {
-				if entry.ready {
-					delete(rc.responseCache, key)
-					break
-				}
-			}
-		}
-		// Third pass: an entry whose owner has passed the deadline is also
-		// safe to evict — closing its `done` lets any parked waiter fall
-		// through to `ERR retry` instead of blocking forever.  Without this
-		// pass a burst of !ready leaks (panics in the owner path, etc.)
-		// could fill the map and lock further axchg out of the cid.
-		if len(rc.responseCache) >= maxProxyResponseCache {
-			for key, entry := range rc.responseCache {
-				if !entry.ready && !now.Before(entry.expires) {
-					if entry.done != nil {
-						close(entry.done)
-						entry.done = nil
-					}
-					delete(rc.responseCache, key)
-					break
-				}
-			}
-		}
+		// FIFO eviction via the insertion-order queue (audit OPT-008):
+		// the previous three full-map scans per insert dominated the
+		// bulk-echo CPU profile (maps.(*Iter).Next 8.4 % + most of
+		// beginResponse's 13.4 %). Popping the queue front is O(1)
+		// amortized and preserves the original guarantees: expired or
+		// completed entries are evicted first, a fresh in-flight entry is
+		// re-queued and never closed prematurely.
+		rc.evictResponseCacheLocked(now)
 	}
 	// expires here bounds how long an owner may take before being reclaimed.
 	// finishResponse resets it once the entry becomes ready.  proxyResponseTTL
 	// is generous compared to the ~150 ms longPollWindow the read side uses.
 	rc.responseCache[nonce] = &cachedProxyResponse{done: make(chan struct{}), expires: now.Add(proxyResponseTTL)}
+	rc.responseOrder = append(rc.responseOrder, nonce)
 	return nil, nil, true
+}
+
+// evictResponseCacheLocked makes room in responseCache by popping the
+// insertion-order queue. Work per call is bounded (64 queue pops): if every
+// candidate is a fresh in-flight entry, the map temporarily overflows by
+// the in-flight count and drains within longPollWindow. Caller holds rc.mu.
+func (rc *reverseConn) evictResponseCacheLocked(now time.Time) {
+	for work := 0; len(rc.responseCache) >= maxProxyResponseCache && work < 64; work++ {
+		if rc.responseOrderHead >= len(rc.responseOrder) {
+			return
+		}
+		oldest := rc.responseOrder[rc.responseOrderHead]
+		rc.responseOrder[rc.responseOrderHead] = 0
+		rc.responseOrderHead++
+		if rc.responseOrderHead == len(rc.responseOrder) {
+			rc.responseOrder = rc.responseOrder[:0]
+			rc.responseOrderHead = 0
+		} else if rc.responseOrderHead > 4096 && rc.responseOrderHead*2 >= len(rc.responseOrder) {
+			rc.responseOrder = append([]uint64(nil), rc.responseOrder[rc.responseOrderHead:]...)
+			rc.responseOrderHead = 0
+		}
+		entry, ok := rc.responseCache[oldest]
+		if !ok {
+			continue // already consumed by its owner or a retry lookup
+		}
+		if !entry.ready && now.Before(entry.expires) {
+			// Fresh in-flight: not evictable. Re-queue at the back and
+			// stop this pass — later passes will find it expired or
+			// finished.
+			rc.responseOrder = append(rc.responseOrder, oldest)
+			return
+		}
+		if !entry.ready {
+			// The owner has passed its deadline: release parked waiters
+			// so they fall through to ERR retry instead of blocking.
+			if entry.done != nil {
+				close(entry.done)
+				entry.done = nil
+			}
+		}
+		delete(rc.responseCache, oldest)
+	}
+}
+
+// compactResponseOrderLocked also runs below the eviction threshold: TTL
+// cleanup must not leave an ever-growing FIFO on quiet, long-lived tunnels.
+func (rc *reverseConn) compactResponseOrderLocked() {
+	if len(rc.responseCache) == 0 {
+		rc.responseOrder = nil
+		rc.responseOrderHead = 0
+		return
+	}
+	seen := make(map[uint64]struct{}, len(rc.responseCache))
+	order := rc.responseOrder[:0]
+	for _, nonce := range rc.responseOrder[rc.responseOrderHead:] {
+		if _, ok := rc.responseCache[nonce]; !ok {
+			continue
+		}
+		if _, ok := seen[nonce]; ok {
+			continue
+		}
+		seen[nonce] = struct{}{}
+		order = append(order, nonce)
+	}
+	if cap(order) > 2*len(order)+64 {
+		order = append([]uint64(nil), order...)
+	}
+	rc.responseOrder = order
+	rc.responseOrderHead = 0
 }
 
 func (rc *reverseConn) materializeCachedResponseLocked(entry *cachedProxyResponse) []string {
 	if entry == nil || !entry.ready {
 		return nil
+	}
+	if entry.segments != nil {
+		// Retained full-segment response (aread idempotency, audit F-4):
+		// the drained chunk is not kept in outbound, so the entry itself
+		// carries the byte-identical segment list for the retry window.
+		out := make([]string, 0, 1+len(entry.segments))
+		out = append(out, entry.writeStatus)
+		out = append(out, cloneSegments(entry.segments)...)
+		return out
 	}
 	out := []string{entry.writeStatus}
 	if entry.readSeq != 0 {
@@ -481,6 +572,26 @@ func (rc *reverseConn) finishResponse(nonce uint64, response []string, now time.
 				entry.readHead = ""
 			}
 		}
+		entry.ready = true
+		entry.expires = now.Add(proxyResponseTTL)
+		close(entry.done)
+		entry.done = nil
+	}
+	rc.mu.Unlock()
+}
+
+// finishResponseSegments publishes an aread response reserved by
+// beginResponse (audit F-4). Unlike the axchg path the drained chunk is
+// not retained in outbound, so the segment list itself is cached and a
+// legacy agent retrying the same nonce after a lost UDP response gets a
+// byte-identical answer instead of a false replay rejection. Safe to call
+// exactly once per owner; rc.mu must not be held by the caller.
+func (rc *reverseConn) finishResponseSegments(nonce uint64, writeStatus string, segments []string, now time.Time) {
+	rc.mu.Lock()
+	entry, ok := rc.responseCache[nonce]
+	if ok && !entry.ready {
+		entry.writeStatus = writeStatus
+		entry.segments = cloneSegments(segments)
 		entry.ready = true
 		entry.expires = now.Add(proxyResponseTTL)
 		close(entry.done)
@@ -949,6 +1060,7 @@ func (s *Server) reversePumpOperator(cid string, rc *reverseConn) {
 				return
 			}
 			rc.opToAgent.Write(buf[:n])
+			rc.lastPayloadTime.Store(time.Now().UnixNano())
 			rc.expires = time.Now().Add(reverseTTL)
 			rc.signalReadersForBufferLocked()
 			rc.mu.Unlock()
@@ -956,6 +1068,16 @@ func (s *Server) reversePumpOperator(cid string, rc *reverseConn) {
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				s.reverseHalfCloseOp(cid, rc)
+				// Operator half-close is a write-side EOF only. The target's
+				// remaining response flows back through awrite until the agent
+				// ends the tunnel (aclose, or the idle TTL reap marks the cid
+				// closed) — reverseCloseConn closes rc.operator there. Park
+				// until then: returning immediately made
+				// handleSOCKS5Operator's deferred conn.Close() fire on a socket
+				// the target's reply still needed ("operator write: writev …
+				// use of closed network connection" → the client received zero
+				// bytes of a complete response).
+				s.reverseAwaitAgentClose(cid, rc)
 			} else {
 				s.reverseCloseConn(cid, rc, "operator error: "+err.Error())
 			}
@@ -977,6 +1099,68 @@ func (s *Server) reverseHalfCloseOp(cid string, rc *reverseConn) {
 	}
 	rc.mu.Unlock()
 	s.logger.Printf("reverse half-close op cid=%s", cid)
+}
+
+// reverseHalfCloseWait bounds idle time after half-close on the SOCKS
+// handler; successful payload delivery and pending bytes extend it. The agent ending the tunnel (aclose) or the idle TTL reap is
+// the normal wake-up; the window only matters for an agent that vanishes
+// without aclose. Package variable so tests can shorten it.
+var reverseHalfCloseWait = 30 * time.Second
+
+// reverseAwaitAgentClose parks the SOCKS handler after the operator has
+// half-closed its write side (EOF on the operator socket). The tunnel
+// stays half-open: the agent still drains opToAgent, the target still
+// replies, and awrite still writes to the still-open operator socket.
+// The park ends when the tunnel ends — aclose or the idle TTL reap marks
+// agentClosed and reverseCloseConn closes rc.operator — or when
+// reverseHalfCloseWait of actual idle time elapses, whichever comes first. Without this park
+// handleSOCKS5Operator's deferred conn.Close() fired immediately on EOF
+// and every reply sent after the half-close was lost ("operator write:
+// use of closed network connection" → the client received zero bytes of
+// a complete response).
+func (s *Server) reverseAwaitAgentClose(cid string, rc *reverseConn) {
+	rc.mu.Lock()
+	if rc.agentClosed {
+		rc.mu.Unlock()
+		return
+	}
+	rc.tunnelEndOnce.Do(func() { rc.tunnelEnd = make(chan struct{}) })
+	end := rc.tunnelEnd
+	rc.mu.Unlock()
+
+	started := time.Now()
+	timer := time.NewTimer(reverseHalfCloseWait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-end:
+			return
+		case <-timer.C:
+			remaining := rc.halfCloseRemaining(started, time.Now(), reverseHalfCloseWait)
+			if remaining <= 0 {
+				return
+			}
+			timer.Reset(remaining)
+		}
+	}
+}
+
+// halfCloseRemaining separates the idle decision from timers so activity
+// beyond the production 30-second window can be tested with a logical clock.
+func (rc *reverseConn) halfCloseRemaining(started, now time.Time, idle time.Duration) time.Duration {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.agentClosed {
+		return 0
+	}
+	if rc.opToAgent.Len() > 0 || len(rc.outbound) > 0 || rc.outboundInFlight > 0 || len(rc.oooWrite) > 0 || rc.operatorWritesInFlight.Load() > 0 {
+		return idle
+	}
+	last := started
+	if stamp := rc.lastPayloadTime.Load(); stamp > last.UnixNano() {
+		last = time.Unix(0, stamp)
+	}
+	return idle - now.Sub(last)
 }
 
 // reverseCloseConn marks the tunnel as closed from one side and removes it
@@ -1002,6 +1186,15 @@ func (s *Server) reverseCloseConn(cid string, rc *reverseConn, reason string) {
 		_ = rc.operator.Close()
 		rc.opCond.Broadcast()
 		rc.closeAllReadersLocked() // Шаг C: unblock every parked long-poll
+		// Wake reverseAwaitAgentClose: the SOCKS handler parks here after
+		// the operator half-closed so the target's remaining reply can
+		// flow back before the socket goes away. Guarded by the same
+		// once-per-close condition above, so the channel is closed exactly
+		// once under rc.mu — a handler that already read the channel under
+		// rc.mu released the lock before parking on it.
+		if rc.tunnelEnd != nil {
+			close(rc.tunnelEnd)
+		}
 		closedNow = true
 	}
 	rc.mu.Unlock()
@@ -1320,11 +1513,59 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 		return []string{proxyAuthFailResponse}
 	}
 
+	// Retry idempotency (audit F-4): a legacy agent resends the exact same
+	// nonce after a lost UDP response. The response cache returns the
+	// byte-identical segments; an in-flight duplicate waits like axchg
+	// instead of racing into a false replay rejection.
 	rc.mu.Lock()
-	if !rc.acceptNonce(nonce) {
+	cached, wait, owner := rc.beginResponse(nonce, now)
+	if cached != nil {
+		rc.mu.Unlock()
+		return cached
+	}
+	if wait != nil {
+		rc.mu.Unlock()
+		timer := time.NewTimer(longPollWindow + time.Second)
+		select {
+		case <-wait:
+			timer.Stop()
+			rc.mu.Lock()
+			entry := rc.responseCache[nonce]
+			if out := rc.materializeCachedResponseLocked(entry); out != nil {
+				rc.mu.Unlock()
+				return out
+			}
+			rc.mu.Unlock()
+			return []string{"ERR retry"}
+		case <-timer.C:
+			return []string{"ERR retry"}
+		}
+	}
+	if !owner {
 		rc.mu.Unlock()
 		return []string{proxyAuthFailResponse}
 	}
+	duplicateNonce := !rc.acceptNonce(nonce)
+	rc.mu.Unlock()
+
+	// A duplicate nonce whose cache entry was already evicted re-answers
+	// idempotently instead of a false replay rejection (audit F-4): aread
+	// has no outbound retention to re-deliver from, so EMPTY (or CLOSED)
+	// is the safe answer, matching the axchg re-apply-without-new-drain rule.
+	if duplicateNonce {
+		rc.mu.Lock()
+		isClosed := rc.readEOFReadyLocked()
+		rc.expires = now.Add(reverseTTL)
+		rc.mu.Unlock()
+		out := []string{"EMPTY"}
+		if isClosed {
+			out[0] = "CLOSED"
+		}
+		rc.finishResponseSegments(nonce, out[0], nil, now)
+		return out
+	}
+
+	rc.mu.Lock()
 	bufEmpty := rc.opToAgent.Len() == 0
 	rc.mu.Unlock()
 	if bufEmpty {
@@ -1333,15 +1574,19 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 
 	rc.mu.Lock()
 	if rc.opToAgent.Len() == 0 {
-		isClosed := rc.opClosed || rc.agentClosed
+		isClosed := rc.readEOFReadyLocked()
 		rc.expires = now.Add(reverseTTL)
 		rc.mu.Unlock()
 		if isClosed {
-			return []string{"CLOSED"}
+			out := []string{"CLOSED"}
+			rc.finishResponseSegments(nonce, out[0], nil, now)
+			return out
 		}
-		return []string{"WAIT"}
+		out := []string{"WAIT"}
+		rc.finishResponseSegments(nonce, out[0], nil, now)
+		return out
 	}
-	// Reserve one byte of plaintext budget for the compressor's flag byte
+	// Reserve one byte of plaintext budget for the compressor flag byte
 	// (see internal/proxy/compress.go). Without this, an incompressible
 	// chunk would tip the on-wire size over maxRead.
 	take := rc.opToAgent.Len()
@@ -1350,18 +1595,26 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 	}
 	rawBuf := gproxy.GetBuf(take)
 	// defer rather than eager release so a panic in compressor.Encode or
-	// SealChunkTo doesn't leak the pooled buffer.
+	// SealChunkTo does not leak the pooled buffer.
 	defer gproxy.PutBuf(rawBuf)
 	_, _ = rc.opToAgent.Read(*rawBuf)
 	rc.seqOpToA++
 	seq := rc.seqOpToA
+	rc.outboundInFlight++
+	rc.outboundReservedBytes += take
 	rc.expires = now.Add(reverseTTL)
-	rc.opCond.Broadcast() // wake operator pump if it was blocked
 	rc.mu.Unlock()
+	defer func() {
+		rc.mu.Lock()
+		rc.outboundInFlight--
+		rc.outboundReservedBytes -= take
+		rc.opCond.Broadcast()
+		rc.mu.Unlock()
+	}()
 
 	plaintext := rc.compressor.Encode(*rawBuf)
-	// Seal into a pooled dst buffer — base64.EncodeToString below allocates
-	// its own string, so `b64` doesn't reference the pool buffer once
+	// Seal into a pooled dst buffer; base64.EncodeToString below allocates
+	// its own string, so b64 does not reference the pool buffer once
 	// EncodeToString returns; the defer releases the scratch on all paths.
 	ctBufPtr := gproxy.GetBuf(len(plaintext) + 16)
 	defer gproxy.PutBuf(ctBufPtr)
@@ -1369,6 +1622,7 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 	b64 := base64.StdEncoding.EncodeToString(ct)
 	out := []string{"DATA " + strconv.FormatUint(seq, 16)}
 	out = append(out, codec.ChunkString(b64, codec.TXTChunkSize)...)
+	rc.finishResponseSegments(nonce, out[0], out[1:], now)
 	return out
 }
 
@@ -1797,7 +2051,24 @@ func (s *Server) collectAxchgRead(rc *reverseConn, maxRead int, now time.Time, a
 		return []string{"EMPTY"}
 	}
 	if rc.opToAgent.Len() == 0 {
-		isClosed := rc.opClosed || rc.agentClosed
+		// An unacked outbound chunk may have been lost in transit (UDP
+		// response dropped by an overloaded kernel buffer, resolver
+		// hiccup). Re-deliver the oldest one instead of CLOSED/EMPTY so
+		// the agent's reorder buffer never strands a gap — applyReadAck
+		// releases a chunk only after the agent confirmed writing it to
+		// its target. Without this re-delivery a lost chunk stayed
+		// stranded until the 128-chunk unacked cap fired, and the CLOSED
+		// below truncated the agent's stream at that gap ("stream
+		// truncated at seq N, K chunks lost" → silent target data loss).
+		// The tunnel-end CLOSED is emitted only once every retained chunk
+		// has been re-delivered and acknowledged.
+		if data := rc.oldestOutboundLocked(); data != nil {
+			rc.axchgHadData = true
+			rc.expires = now.Add(reverseTTL)
+			rc.mu.Unlock()
+			return data
+		}
+		isClosed := rc.readEOFReadyLocked()
 		rc.axchgHadData = isClosed
 		rc.expires = now.Add(reverseTTL)
 		rc.mu.Unlock()
@@ -1854,6 +2125,12 @@ func (s *Server) collectAxchgRead(rc *reverseConn, maxRead int, now time.Time, a
 	return out
 }
 
+// readEOFReadyLocked requires every reserved DATA chunk to be published
+// and acknowledged before propagating the operator's write-side EOF.
+func (rc *reverseConn) readEOFReadyLocked() bool {
+	return (rc.opClosed || rc.agentClosed) && rc.opToAgent.Len() == 0 && rc.outboundInFlight == 0 && len(rc.outbound) == 0
+}
+
 func (rc *reverseConn) oldestOutboundLocked() []string {
 	var (
 		seq  uint64
@@ -1878,7 +2155,7 @@ func (s *Server) collectRetainedAxchgRead(rc *reverseConn, now time.Time) []stri
 		return data
 	}
 	rc.expires = now.Add(reverseTTL)
-	if rc.opClosed || rc.agentClosed {
+	if rc.readEOFReadyLocked() {
 		return []string{"CLOSED"}
 	}
 	return []string{"EMPTY"}
@@ -1899,7 +2176,7 @@ func (s *Server) cidForReverseConn(rc *reverseConn) string {
 
 // --- Cleanup & shutdown ----------------------------------------------------
 
-func (s *Server) proxyCleanupExpiredLocked(now time.Time) {
+func (s *Server) proxyCleanupExpired(now time.Time) {
 	if s.reverse == nil {
 		return
 	}
@@ -1950,6 +2227,7 @@ func (s *Server) proxyCleanupExpiredLocked(now time.Time) {
 				delete(item.rc.responseCache, nonce)
 			}
 		}
+		item.rc.compactResponseOrderLocked()
 		expired := now.After(item.rc.expires)
 		both := item.rc.opClosed && item.rc.agentClosed
 		item.rc.mu.Unlock()

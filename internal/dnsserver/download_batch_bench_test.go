@@ -26,7 +26,7 @@ func TestDownloadBatchReturnsSubslice(t *testing.T) {
 
 	// A regression to `append([]string(nil), chunks[from:end]...)` would
 	// yield a slice whose backing array differs.
-	origData := unsafe.SliceData(chunks[from:from+1])
+	origData := unsafe.SliceData(chunks[from : from+1])
 	gotData := unsafe.SliceData(batch[:1])
 	if origData != gotData {
 		t.Fatal("downloadBatch is copying instead of sub-slicing; regression re-introduced the wasted append")

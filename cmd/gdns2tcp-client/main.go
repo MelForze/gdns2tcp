@@ -39,8 +39,8 @@ const (
 	defaultChunkSize           = 180
 	minChunkSize               = 32
 	retryBackoff               = 250 * time.Millisecond
-	defaultDownloadParallelism = 32
-	maxDownloadParallelism     = 64
+	defaultDownloadParallelism = 64
+	maxDownloadParallelism     = 128
 	// uploadIndexPlaceholderWidth is the number of decimal digits reserved
 	// when effectiveUploadChunkSize probes the QNAME budget. Must be at
 	// least large enough to hold strconv.Itoa(server.maxTransferChunks-1)
@@ -106,6 +106,7 @@ type txtResolver struct {
 	poolMu  sync.Mutex
 	closed  bool
 	tcpPool *tcpPool
+	udpPool *udpPool
 }
 
 var errResolverClosed = errors.New("DNS resolver closed")
@@ -122,9 +123,14 @@ func (r *txtResolver) close() {
 	r.closed = true
 	pool := r.tcpPool
 	r.tcpPool = nil
+	upool := r.udpPool
+	r.udpPool = nil
 	r.poolMu.Unlock()
 	if pool != nil {
 		pool.close()
+	}
+	if upool != nil {
+		upool.close()
 	}
 }
 
@@ -311,6 +317,15 @@ func runClient(cfg config) error {
 	switch strings.ToLower(cfg.mode) {
 	case "test":
 		fmt.Printf("server selected %s upload encoding\n", encoding)
+		if strings.TrimSpace(cfg.pass) != "" {
+			// The encoding probe is deliberately unauthenticated so a fresh
+			// host can probe before it has the shared secret — which means
+			// -test cannot catch a mistyped password. Say so explicitly:
+			// a green -test against a wrong -password otherwise reads as
+			// credential validation and surfaces as "Authentication failed."
+			// on the first authenticated command instead.
+			fmt.Println("note: -test does not validate the password; run -list to verify credentials")
+		}
 	case "list":
 		return listFiles(resolver, cfg)
 	case "upload":
@@ -322,7 +337,6 @@ func runClient(cfg config) error {
 	}
 	return nil
 }
-
 
 func parseFlags() config {
 	cfg := config{}
@@ -347,7 +361,7 @@ func parseFlags() config {
 	flag.IntVar(&cfg.retries, "retries", 3, "DNS query attempts before failing")
 	flag.Int64Var(&cfg.maxDownloadBytes, "max-download-bytes", defaultMaxDownloadBytes, "maximum decompressed download size")
 	flag.BoolVar(&cfg.tcp, "tcp", false, "use TCP instead of UDP for DNS queries")
-	flag.IntVar(&cfg.parallelism, "parallelism", defaultDownloadParallelism, "concurrent DNS queries during download and upload (1-64)")
+	flag.IntVar(&cfg.parallelism, "parallelism", defaultDownloadParallelism, "concurrent DNS queries during download and upload (1-128)")
 	flag.IntVar(&cfg.batch, "batch", defaultDownloadBatch, "chunks per DNS response when downloading (1-32; 1 disables batching)")
 	flag.BoolVar(&cfg.noResume, "no-resume", false, "disable resume from local cache and always fetch all chunks")
 	flag.StringVar(&cfg.cacheDir, "cache-dir", "", "download resume cache directory (default: OS user cache)")
@@ -538,32 +552,59 @@ func (r *txtResolver) queryOnce(name string) (string, error) {
 	}
 	addr := net.JoinHostPort(r.server, r.port)
 	var resp []byte
+	var releaseUDP func()
 	if r.useTCP {
 		// Persistent pool avoids ephemeral-port exhaustion on
 		// multi-thousand-query downloads (parallelism=32 + ~11K
 		// chunks bursts out ~16K connections within seconds).
-		r.poolMu.Lock()
-		if r.closed {
-			r.poolMu.Unlock()
-			return "", errResolverClosed
-		}
-		if r.tcpPool == nil {
-			r.tcpPool = newTCPPool(addr)
-		}
-		pool := r.tcpPool
-		r.poolMu.Unlock()
-		resp, err = pool.exchange(q, timeout)
+		resp, err = r.exchangeTCP(addr, q, timeout)
 	} else {
-		resp, err = exchangeUDP(addr, q, timeout)
+		resp, releaseUDP, err = r.exchangeUDP(addr, q, timeout)
 	}
 	if err != nil {
 		return "", err
 	}
 	value, err := parseTXTResponse(resp, binary.BigEndian.Uint16(q[:2]))
+	if releaseUDP != nil {
+		// The parsed value is a fresh string; the pooled scratch
+		// buffer behind resp is dead from here on (including the
+		// TC-fallback branch below, which overwrites resp with the
+		// TCP response).
+		releaseUDP()
+	}
+	if err != nil && !r.useTCP && errors.Is(err, errDNSResponseTruncated) {
+		// Per-query TCP fallback: a UDP reply carrying TC=1 mid-transfer
+		// (recursive-resolver reply caps like unbound's max-udp-size,
+		// finding-6-style middleboxes) used to fail the whole transfer.
+		// Retry the same query over DNS-over-TCP once before giving up —
+		// the pool is kept for the resolver lifetime so subsequent
+		// truncated queries reuse the established connection.
+		resp, err = r.exchangeTCP(addr, q, timeout)
+		if err != nil {
+			return "", err
+		}
+		value, err = parseTXTResponse(resp, binary.BigEndian.Uint16(q[:2]))
+	}
 	if err != nil {
 		return "", fmt.Errorf("%w for %s", err, name)
 	}
 	return value, nil
+}
+
+// exchangeTCP routes a single query through the lazily created persistent
+// TCP pool (shared by the -tcp mode and the per-query TC fallback).
+func (r *txtResolver) exchangeTCP(addr string, q []byte, timeout time.Duration) ([]byte, error) {
+	r.poolMu.Lock()
+	if r.closed {
+		r.poolMu.Unlock()
+		return nil, errResolverClosed
+	}
+	if r.tcpPool == nil {
+		r.tcpPool = newTCPPool(addr)
+	}
+	pool := r.tcpPool
+	r.poolMu.Unlock()
+	return pool.exchange(q, timeout)
 }
 
 func testConnection(resolver *txtResolver, domain string) (string, error) {
@@ -642,6 +683,14 @@ func uploadFile(resolver *txtResolver, cfg config) error {
 	if err != nil {
 		return err
 	}
+	// Transfer-codec negotiation (audit efficiency idea №2): ask the server
+	// whether it accepts zstd-compressed upload streams.  Any failure or
+	// unexpected answer keeps the classic gzip pipeline, so old servers
+	// (which answer base32 to the EnCoDiNgZstd probe) simply keep working.
+	useZstd := false
+	if value, zerr := resolver.query("EnCoDiNgZstd.test." + cfg.longestBudgetDomain()); zerr == nil && value == "zstd-ok" {
+		useZstd = true
+	}
 
 	sid, err := protocol.NewSID()
 	if err != nil {
@@ -663,8 +712,14 @@ func uploadFile(resolver *txtResolver, cfg config) error {
 	gzipPath := filepath.Join(spoolDir, "payload.gz")
 	protectedPath := filepath.Join(spoolDir, "payload.gdt")
 	encodedPath := filepath.Join(spoolDir, "payload.txt")
-	if err := codec.CompressFile(inputPath, gzipPath); err != nil {
-		return fmt.Errorf("compress input file: %w", err)
+	if useZstd {
+		if err := codec.CompressFileZstd(inputPath, gzipPath); err != nil {
+			return fmt.Errorf("compress input file: %w", err)
+		}
+	} else {
+		if err := codec.CompressFile(inputPath, gzipPath); err != nil {
+			return fmt.Errorf("compress input file: %w", err)
+		}
 	}
 	if err := secure.ProtectFile(cfg.pass, gzipPath, protectedPath); err != nil {
 		return err
@@ -685,7 +740,13 @@ func uploadFile(resolver *txtResolver, cfg config) error {
 		return err
 	}
 	defer encodedFile.Close()
-	initArgs := append([]string{sid, strconv.Itoa(chunkCount), strconv.Itoa(effectiveChunkSize), encoding}, filenameLabels...)
+	// The uinit wire encoding carries the negotiated codec suffix; the
+	// spool encoding itself stays the plain base32/base64 form.
+	wireEncoding := encoding
+	if useZstd {
+		wireEncoding += "+zstd"
+	}
+	initArgs := append([]string{sid, strconv.Itoa(chunkCount), strconv.Itoa(effectiveChunkSize), wireEncoding}, filenameLabels...)
 	initNames := authenticatedNames(cfg, "uinit", initArgs)
 	if longest := longestNameLen(initNames); longest > 253 {
 		return fmt.Errorf("DNS upload init name is %d characters (limit 253); use a shorter filename or domain", longest)
@@ -713,6 +774,50 @@ func uploadFile(resolver *txtResolver, cfg config) error {
 	}
 	close(jobs)
 
+	// Adaptive upload concurrency (audit OPT-011), mirroring the agent's
+	// proven controller in cmd/gdns2tcp-client-proxy:
+	//   1. per-chunk retry with backoff — a rate-limited or timed-out chunk
+	//      is retried instead of aborting the whole upload (the server acks
+	//      duplicate chunk indexes silently, so retries are idempotent);
+	//   2. an error-rate-driven limit on active workers — every retry event
+	//      counts as an error in a 3 s window; >30 % errors scale the limit
+	//      down, <5 % scales it back up, floor of 2 workers.
+	limiter := newUploadLimiter(parallelism)
+	defer limiter.stop()
+	var activeLimit atomic.Int32
+	activeLimit.Store(int32(parallelism))
+	const (
+		uploadChunkMaxAttempts = 3
+		uploadRetryBackoff     = 250 * time.Millisecond
+	)
+	var (
+		retryEvents  atomic.Int64
+		chunkOKs     atomic.Int64
+		stopControl  = make(chan struct{})
+		controllerWG sync.WaitGroup
+	)
+	controllerWG.Add(1)
+	go func() {
+		defer controllerWG.Done()
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-stopControl:
+				return
+			case <-ticker.C:
+				errs := retryEvents.Swap(0)
+				successes := chunkOKs.Swap(0)
+				cur := int(activeLimit.Load())
+				if next := nextUploadLimit(cur, parallelism, successes, errs); next != cur {
+					activeLimit.Store(int32(next))
+					limiter.set(next)
+				}
+			}
+		}
+	}()
+
 	var (
 		done      atomic.Bool
 		completed atomic.Int32
@@ -725,57 +830,101 @@ func uploadFile(resolver *txtResolver, cfg config) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// One buffer per worker (audit F-6): the chunk is converted to a
+			// string by dnsSafeChunk before the next ReadAt, so nothing escapes.
+			chunkBuf := make([]byte, effectiveChunkSize)
 			for index := range jobs {
 				if done.Load() {
 					return
 				}
-				chunk, err := readSpoolChunk(encodedFile, int64(index)*int64(effectiveChunkSize), effectiveChunkSize)
-				if err != nil {
-					firstErr.Do(func() { uploadErr = fmt.Errorf("read upload spool chunk %d: %w", index, err) })
-					done.Store(true)
+				if !limiter.acquire() {
 					return
 				}
-				wireChunk := dnsSafeChunk(string(chunk), encoding)
-				labels := codec.ChunkString(wireChunk, 63)
-				requestArgs := append([]string{sid, strconv.Itoa(index)}, labels...)
-				requestNames := authenticatedNames(cfg, "u", requestArgs)
-				if longest := longestNameLen(requestNames); longest > 253 {
-					firstErr.Do(func() {
-						uploadErr = fmt.Errorf("DNS query name for chunk %d is %d characters (limit 253); reduce -chunk-size or use a shorter domain", index, longest)
-					})
-					done.Store(true)
+				// Release on every path, including terminal errors and completion.
+				keepGoing := func() bool {
+					defer limiter.release()
+					if done.Load() {
+						return false
+					}
+
+					chunk, err := readSpoolChunk(encodedFile, int64(index)*int64(effectiveChunkSize), effectiveChunkSize, chunkBuf)
+					if err != nil {
+						firstErr.Do(func() { uploadErr = fmt.Errorf("read upload spool chunk %d: %w", index, err) })
+						done.Store(true)
+						limiter.stop()
+						return false
+					}
+					wireChunk := dnsSafeChunk(string(chunk), encoding)
+					labels := codec.ChunkString(wireChunk, 63)
+					requestArgs := append([]string{sid, strconv.Itoa(index)}, labels...)
+					requestNames := authenticatedNames(cfg, "u", requestArgs)
+					if longest := longestNameLen(requestNames); longest > 253 {
+						firstErr.Do(func() {
+							uploadErr = fmt.Errorf("DNS query name for chunk %d is %d characters (limit 253); reduce -chunk-size or use a shorter domain", index, longest)
+						})
+						done.Store(true)
+						limiter.stop()
+						return false
+					}
+					var response string
+					var queryErr error
+					for attempt := 1; attempt <= uploadChunkMaxAttempts; attempt++ {
+						if done.Load() {
+							return false
+						}
+						response, queryErr = resolver.queryNames(requestNames)
+						if queryErr == nil {
+							chunkOKs.Add(1)
+							break
+						}
+						retryEvents.Add(1)
+						if attempt < uploadChunkMaxAttempts && !done.Load() {
+							select {
+							case <-stopControl:
+							case <-time.After(uploadRetryBackoff * time.Duration(attempt)):
+							}
+						}
+					}
+					if queryErr != nil {
+						firstErr.Do(func() { uploadErr = fmt.Errorf("upload chunk %d: %w", index, queryErr) })
+						done.Store(true)
+						limiter.stop()
+						return false
+					}
+					// Server returns: chunk index (ack) or "-1" (upload complete).
+					// An error is a non-numeric string.
+					respIdx, parseErr := strconv.Atoi(response)
+					if parseErr != nil {
+						firstErr.Do(func() { uploadErr = fmt.Errorf("server returned upload error: %s", response) })
+						done.Store(true)
+						limiter.stop()
+						return false
+					}
+					if respIdx == -1 {
+						done.Store(true)
+						limiter.stop()
+					} else if respIdx != index {
+						firstErr.Do(func() {
+							uploadErr = fmt.Errorf("upload chunk %d: server acknowledged chunk %d instead", index, respIdx)
+						})
+						done.Store(true)
+						limiter.stop()
+						return false
+					}
+					n := int(completed.Add(1))
+					pb.render(n)
+					return !done.Load()
+				}()
+				if !keepGoing {
 					return
 				}
-				response, err := resolver.queryNames(requestNames)
-				if err != nil {
-					firstErr.Do(func() { uploadErr = fmt.Errorf("upload chunk %d: %w", index, err) })
-					done.Store(true)
-					return
-				}
-				// Server returns: chunk index (ack) or "-1" (upload complete).
-				// An error is a non-numeric string.
-				respIdx, parseErr := strconv.Atoi(response)
-				if parseErr != nil {
-					firstErr.Do(func() { uploadErr = fmt.Errorf("server returned upload error: %s", response) })
-					done.Store(true)
-					return
-				}
-				if respIdx == -1 {
-					done.Store(true)
-				} else if respIdx != index {
-					firstErr.Do(func() {
-						uploadErr = fmt.Errorf("upload chunk %d: server acknowledged chunk %d instead", index, respIdx)
-					})
-					done.Store(true)
-					return
-				}
-				n := int(completed.Add(1))
-				pb.render(n)
 			}
 		}()
 	}
 
 	wg.Wait()
+	close(stopControl)
+	controllerWG.Wait()
 	if uploadErr != nil {
 		return uploadErr
 	}
@@ -793,6 +942,10 @@ func downloadFile(resolver *txtResolver, cfg config) error {
 	}
 	outputPath, err := resolveOutputPath(outputPath)
 	if err != nil {
+		return err
+	}
+	// Early refusal (audit M1b.1 / F-2): fail before any DNS round-trip.
+	if err := checkOutputAbsent(outputPath); err != nil {
 		return err
 	}
 
@@ -935,6 +1088,16 @@ func downloadFile(resolver *txtResolver, cfg config) error {
 		return err
 	}
 	if err := decodeDownloadedFile(spoolPath, cfg.pass, outputPath, cfg.maxDownloadBytes, sourceSHA256); err != nil {
+		// A publish refusal (errors.Is(err, os.ErrExist)) means the payload
+		// decoded, decrypted and digest-verified - the transfer succeeded
+		// except for publishing. The spool cannot serve a useful retry
+		// (checkOutputAbsent makes this path TOCTOU-rare, and a retry would
+		// refuse again), and leaving it warm produced the 0.6 s / 5.8 s
+		// warm-download alternation (report N.3.2 root cause). Clear it.
+		if errors.Is(err, os.ErrExist) {
+			_ = cache.clear()
+			return err
+		}
 		if usedCachedBatches {
 			_ = cache.clear()
 			_ = cache.releaseLock()
@@ -1041,6 +1204,11 @@ func decodeDownloadedFile(spoolPath, pass, outputPath string, maxDownloadBytes i
 	if err := secure.OpenFile(pass, protectedPath, compressedPath); err != nil {
 		return err
 	}
+	// Peak-disk trim (audit F-5): the decoded wire payload served its only
+	// purpose (OpenFile input). Remove it now - the exit-time defer turns
+	// into a no-op - so the output dir peaks at two intermediates
+	// (compressed + tmpOutput) instead of three file-sized copies.
+	_ = os.Remove(protectedPath)
 	tmpOutput, err := os.CreateTemp(dir, ".gdns2tcp-output-*")
 	if err != nil {
 		return err
@@ -1089,7 +1257,7 @@ func fileSHA256(path string) (string, error) {
 func publishOutputNoOverwrite(tmpPath, outputPath string) error {
 	if err := os.Link(tmpPath, outputPath); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("output file already exists: %s", outputPath)
+			return outputExistsError{outputPath}
 		}
 		return err
 	}
@@ -1119,6 +1287,36 @@ func resolveOutputPath(path string) (string, error) {
 		return "", errors.New("output file is required")
 	}
 	return filepath.Abs(path)
+}
+
+// outputExistsError refuses an existing destination while still matching
+// os.ErrExist via errors.Is (audit M1b.1 / F-2). The user-visible text is
+// unchanged from the late-publish refusal so existing scripts and tests
+// that match the message keep working.
+type outputExistsError struct{ path string }
+
+func (e outputExistsError) Error() string {
+	return "output file already exists: " + e.path
+}
+
+func (e outputExistsError) Is(target error) bool { return target == os.ErrExist }
+
+// checkOutputAbsent is the EARLY destination existence check. It runs before
+// dinit so a download to an existing -out fails in milliseconds instead of
+// after the full transfer (report N.3.1: a 10 MiB download used to be wasted;
+// the failed publish also left the resume spool warm, which produced the
+// 0.6 s / 5.8 s warm-download alternation - N.3.2 root cause).
+// os.Lstat (not Stat) deliberately matches the late os.Link semantics: a
+// symlink counts as existing even if its target is missing. The late
+// os.Link in publishOutputNoOverwrite stays as the TOCTOU-safe final gate -
+// between this check and the publish the destination may still appear.
+func checkOutputAbsent(outputPath string) error {
+	if _, statErr := os.Lstat(outputPath); statErr == nil {
+		return outputExistsError{outputPath}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat output file %s: %w", outputPath, statErr)
+	}
+	return nil
 }
 
 func writeOutput(path string, data []byte) error {
@@ -1165,20 +1363,36 @@ func effectiveUploadChunkSize(domain, sid string, requested int) (int, error) {
 	return 0, errors.New("domain is too long for DNS upload chunks")
 }
 
+// dnsSafeReplacer maps the two base64 characters that are illegal inside
+// DNS labels onto DNS-safe substitutes and drops padding. Package-level
+// because strings.Replacer is immutable and safe for concurrent use —
+// building it per chunk dominated upload-path allocations (optimization
+// audit OPT-002: 14.07 GB over the bench_e2e matrix, 11.7 % of all
+// client allocations).
+var dnsSafeReplacer = strings.NewReplacer("+", "_", "/", "-", "=", "")
+
 func dnsSafeChunk(chunk, encoding string) string {
-	safe := strings.NewReplacer("+", "_", "/", "-", "=", "").Replace(chunk)
+	safe := dnsSafeReplacer.Replace(chunk)
 	if encoding == "base32" {
 		return strings.ToLower(safe)
 	}
 	return safe
 }
 
-func readSpoolChunk(f *os.File, offset int64, max int) ([]byte, error) {
+// readSpoolChunk reads one encoded upload chunk at offset into buf
+// (audit F-6: each upload worker passes one buffer it allocated once, so a
+// 58K-chunk upload drops from 58K allocations to -parallelism). The
+// returned slice is buf[:n]; the caller must finish with it before the
+// next call - the only consumer (uploadFile) converts it to a string
+// immediately.
+func readSpoolChunk(f *os.File, offset int64, max int, buf []byte) ([]byte, error) {
 	if max <= 0 || offset < 0 {
 		return nil, errors.New("invalid spool read")
 	}
-	buf := make([]byte, max)
-	n, err := f.ReadAt(buf, offset)
+	if len(buf) < max {
+		buf = make([]byte, max)
+	}
+	n, err := f.ReadAt(buf[:max], offset)
 	if err != nil && err != io.EOF {
 		return nil, err
 	}

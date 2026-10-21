@@ -1,7 +1,12 @@
 package protocol
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -238,4 +243,90 @@ func TestChunkStringSizesProtocol(t *testing.T) {
 	if got := ChunkString("", 5); len(got) != 0 {
 		t.Fatalf("ChunkString of empty string should return empty, got %v", got)
 	}
+}
+
+// referenceAuthToken reproduces the pre-pool AuthToken implementation
+// (per-part strings.ToLower + strings.Join) so the pooled rewrite stays
+// pinned byte-for-byte to the wire format it replaced. Any digest
+// difference here is an authentication break against every existing peer.
+func referenceAuthToken(secret, domain, command, timestamp string, args []string) string {
+	cmd := command
+	if hasUpper(cmd) {
+		cmd = strings.ToLower(cmd)
+	}
+	parts := []string{AuthVersion, AuthDomain(domain), cmd, timestamp}
+	for _, a := range args {
+		if hasUpper(a) {
+			a = strings.ToLower(a)
+		}
+		parts = append(parts, a)
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(strings.Join(parts, "|")))
+	sum := mac.Sum(nil)
+	return base32LowerNoPadding.EncodeToString(sum[:16])
+}
+
+// TestAuthTokenMatchesReference pins the pooled AuthToken rewrite to the
+// byte-exact output of the original implementation across the input shapes
+// seen on the wire: mixed-case base64 upload payloads (the case that
+// dominated the old ToLower cost), uppercase commands, normalized and
+// mixed-case domains, empty args, Unicode fallbacks (both with and without
+// ASCII uppercase), a literal '|' inside an arg (join-separator semantics),
+// and secret rotation through the pooled hasher.
+func TestAuthTokenMatchesReference(t *testing.T) {
+	cases := []struct {
+		name                string
+		secret, domain, cmd string
+		ts                  string
+		args                []string
+	}{
+		{"lowercase-all", "s3cret", "example.test", "db", "293746", []string{"a1b2c3d4", "14"}},
+		{"mixed-case-base64-arg", "s3cret", "example.test", "u", "293746", []string{"a1b2c3d4", "7", "MzRDdmTi+e8/Foo=Bar"}},
+		{"uppercase-command", "s3cret", "example.test", "UCHUNK", "293746", []string{"sid"}},
+		{"domain-mixed-case", "s3cret", "Example.TEST.", "d", "293746", nil},
+		{"empty-args-slice", "s3cret", "example.test", "c", "293746", nil},
+		{"empty-arg-string", "s3cret", "example.test", "c", "293746", []string{""}},
+		{"unicode-no-ascii-upper", "s3cret", "example.test", "u", "293746", []string{"sid", "üÖä"}},
+		{"unicode-with-ascii-upper", "s3cret", "example.test", "u", "293746", []string{"üXsid"}},
+		{"pipe-inside-arg", "s3cret", "example.test", "u", "293746", []string{"a|b", "c"}},
+		{"second-secret-rekey", "other-secret", "example.test", "db", "293746", []string{"a1b2c3d4", "2"}},
+	}
+	for _, tc := range cases {
+		got := AuthToken(tc.secret, tc.domain, tc.cmd, tc.ts, tc.args)
+		want := referenceAuthToken(tc.secret, tc.domain, tc.cmd, tc.ts, tc.args)
+		if got != want {
+			t.Fatalf("%s: token mismatch: got %q want %q", tc.name, got, want)
+		}
+	}
+	// Re-running the first case after the rekey case must still match —
+	// guards the pooled hasher's key-rotation branch.
+	first := cases[0]
+	if got := AuthToken(first.secret, first.domain, first.cmd, first.ts, first.args); got != referenceAuthToken(first.secret, first.domain, first.cmd, first.ts, first.args) {
+		t.Fatal("token mismatch after pool secret rotation")
+	}
+}
+
+// TestAuthTokenConcurrentMatchesReference exercises the pooled hasher and
+// message buffer from multiple goroutines with two rotating secrets; run
+// under -race this catches pool-escape and state-leak regressions.
+func TestAuthTokenConcurrentMatchesReference(t *testing.T) {
+	var wg sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			secret := fmt.Sprintf("secret-%d", worker%2)
+			for i := 0; i < 200; i++ {
+				args := []string{"a1b2c3d4", strconv.Itoa(i), "MiXeD+CasE/PayLoad="}
+				got := AuthToken(secret, "example.test", "u", "293746", args)
+				want := referenceAuthToken(secret, "example.test", "u", "293746", args)
+				if got != want {
+					t.Errorf("worker %d iter %d: token mismatch", worker, i)
+					return
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
 }

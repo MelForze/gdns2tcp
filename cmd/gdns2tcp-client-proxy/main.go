@@ -34,6 +34,23 @@ import (
 
 const defaultDNSPort = "53"
 
+// proxyDisabledResponse mirrors the server's apoll reply when the tunnel
+// endpoints are compiled out (-allow-proxy off). It is a deterministic
+// server configuration, so the agent must not poll it like a transient
+// error.
+const proxyDisabledResponse = "Proxy is disabled."
+
+// errProxyDisabled is the typed sentinel for that reply: the main poll
+// loop matches it with errors.Is to log once and retry on a slow cadence
+// instead of flooding stderr at poll-max (~5 lines/sec) forever.
+var errProxyDisabled = errors.New("proxy is disabled on the server; start gdns2tcp with -allow-proxy")
+
+// proxyDisabledRetry is the slow retry cadence for the disabled-proxy
+// state. Polling faster cannot help — only a server restart with
+// -allow-proxy can — so 5s keeps the agent responsive to a restart
+// without meaningful load.
+const proxyDisabledRetry = 5 * time.Second
+
 const (
 	agentProtocolUnknown int32 = iota
 	agentProtocolLegacy
@@ -226,6 +243,7 @@ func runAgentWithContext(ctx context.Context, cfg config) error {
 	cfg.querySem = make(chan struct{}, tuningForCfg(cfg).workers)
 	fmt.Printf("polling %s for tunnel requests (max %d concurrent)\n", cfg.domain, cfg.maxConn)
 
+	var apollDisabledOnce sync.Once
 	var live atomic.Int64
 	var tunnelWG sync.WaitGroup
 	delay := cfg.pollMin
@@ -245,6 +263,18 @@ func runAgentWithContext(ctx context.Context, cfg config) error {
 		}
 		cid, target, pollID, v2, err := agentPollVersioned(cfg, resolver)
 		if err != nil {
+			if errors.Is(err, errProxyDisabled) {
+				// Deterministic server configuration: polling faster cannot
+				// help. Log once and retry on the slow cadence so a
+				// misconfigured agent does not flood stderr forever.
+				apollDisabledOnce.Do(func() {
+					fmt.Fprintf(os.Stderr, "apoll: %v; retrying every %v\n", err, proxyDisabledRetry)
+				})
+				if !sleepContext(ctx, proxyDisabledRetry) {
+					continue
+				}
+				continue
+			}
 			fmt.Fprintf(os.Stderr, "apoll: %v\n", err)
 			if !sleepContext(ctx, cfg.pollMax) {
 				continue
@@ -650,6 +680,21 @@ func runBidirectionalTunnel(cfg config, tuning tunnelTuning, resolver *txtResolv
 	activeLimit.Store(int32(tuning.workers))
 	var axchgSuccesses, axchgErrors atomic.Int64
 
+	// Operator half-close state. When the read side returns CLOSED the
+	// op→agent direction is over — but that is only the operator's write
+	// EOF, not the end of the tunnel. The target's remaining reply still
+	// has to flow, so the EOF is propagated to the upstream target as a
+	// write-side half-close and the poll pool stays alive until the
+	// target closes its side (upstream EOF → the normal teardown path)
+	// or the idle grace below expires. Exiting the pool on CLOSED — the
+	// previous behavior — tore the tunnel down with the target's reply
+	// still in flight and silently truncated the operator's response
+	// (echo harness: the target received and echoed all 65,536 bytes
+	// while the operator got ~61.6K).
+	var opHalfCloseOnce sync.Once
+	var activity halfCloseActivity
+	const opClosedIdleGrace = 5 * time.Second
+
 	lifecycleWG.Add(1)
 	go func() {
 		defer lifecycleWG.Done()
@@ -779,11 +824,13 @@ func runBidirectionalTunnel(cfg config, tuning tunnelTuning, resolver *txtResolv
 						case cfg.querySem <- struct{}{}:
 						case <-done:
 							if haveJob {
+								activity.pendingWrites.Add(-1)
 								gproxy.PutBuf(job.bufPtr)
 							}
 							return
 						case <-internalStop:
 							if haveJob {
+								activity.pendingWrites.Add(-1)
 								gproxy.PutBuf(job.bufPtr)
 							}
 							return
@@ -816,10 +863,12 @@ func runBidirectionalTunnel(cfg config, tuning tunnelTuning, resolver *txtResolv
 							select {
 							case <-done:
 								timer.Stop()
+								activity.pendingWrites.Add(-1)
 								gproxy.PutBuf(job.bufPtr)
 								return
 							case <-internalStop:
 								timer.Stop()
+								activity.pendingWrites.Add(-1)
 								gproxy.PutBuf(job.bufPtr)
 								return
 							case <-timer.C:
@@ -830,6 +879,10 @@ func runBidirectionalTunnel(cfg config, tuning tunnelTuning, resolver *txtResolv
 					break
 				}
 				if haveJob {
+					if err == nil {
+						activity.lastData.Store(time.Now().UnixNano())
+					}
+					activity.pendingWrites.Add(-1)
 					gproxy.PutBuf(job.bufPtr)
 				}
 				if err != nil {
@@ -846,10 +899,39 @@ func runBidirectionalTunnel(cfg config, tuning tunnelTuning, resolver *txtResolv
 				case <-internalStop:
 					return
 				}
-				if res.readClosed && (res.ackedWriteSeq == 0 || !haveJob) {
-					return
+				if len(res.readData) > 0 {
+					activity.lastData.Store(time.Now().UnixNano())
 				}
-				if res.readEmpty && !haveJob {
+				if res.readClosed {
+					// The operator's write side is done: propagate its EOF to
+					// the target exactly once, then keep the poll pool alive
+					// so the target's remaining reply still reaches the
+					// operator through awrite.
+					opHalfCloseOnce.Do(func() {
+						if tc, ok := upstream.(*net.TCPConn); ok {
+							_ = tc.CloseWrite()
+						}
+						activity.closedAt.Store(time.Now().UnixNano())
+						fmt.Fprintf(os.Stderr, "upstream half-close cid=%s (operator EOF)\n", cid)
+					})
+					if activity.idle(time.Now(), opClosedIdleGrace) {
+						fmt.Fprintf(os.Stderr, "axchg cid=%s: target idle past %v after operator EOF, closing\n", cid, opClosedIdleGrace)
+						stopAll()
+						return
+					}
+					if !haveJob {
+						// Op→agent direction is over; back off while the
+						// target's reply trickles through the read side.
+						delay *= 2
+						if delay > cfg.pollMax {
+							delay = cfg.pollMax
+						}
+						continue
+					}
+					// Write-bearing CLOSED: the write was acknowledged, so the
+					// round-trip did useful work — fall through and keep the
+					// worker's cadence at poll-min.
+				} else if res.readEmpty && !haveJob {
 					delay *= 2
 					if delay > cfg.pollMax {
 						delay = cfg.pollMax
@@ -913,6 +995,8 @@ func runBidirectionalTunnel(cfg config, tuning tunnelTuning, resolver *txtResolv
 			bufPtr := gproxy.GetBuf(cachedBufSize)
 			n, err := upstream.Read(*bufPtr)
 			if n > 0 {
+				activity.lastData.Store(time.Now().UnixNano())
+				activity.pendingWrites.Add(1)
 				seq++
 				job := awriteJob{
 					seq:    seq,
@@ -922,9 +1006,11 @@ func runBidirectionalTunnel(cfg config, tuning tunnelTuning, resolver *txtResolv
 				select {
 				case writeJobs <- job:
 				case <-done:
+					activity.pendingWrites.Add(-1)
 					gproxy.PutBuf(bufPtr)
 					return
 				case <-internalStop:
+					activity.pendingWrites.Add(-1)
 					gproxy.PutBuf(bufPtr)
 					return
 				}
@@ -1186,6 +1272,9 @@ func agentPollVersioned(cfg config, resolver *txtResolver) (cid, target, pollID 
 		return "", "", "", v2, errors.New(resp)
 	}
 	if !strings.HasPrefix(resp, "OPEN ") {
+		if resp == proxyDisabledResponse {
+			return "", "", "", v2, fmt.Errorf("%w", errProxyDisabled)
+		}
 		return "", "", "", v2, fmt.Errorf("unexpected apoll response: %q", resp)
 	}
 	parts := strings.SplitN(resp[len("OPEN "):], " ", 2)

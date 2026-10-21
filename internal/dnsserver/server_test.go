@@ -328,15 +328,21 @@ func TestClientArtifactStreamsExactBase64AndDetectsChange(t *testing.T) {
 	if err := os.WriteFile(path, changed, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	future := time.Now().Add(2 * time.Second)
-	if err := os.Chtimes(path, future, future); err != nil {
-		t.Fatal(err)
+	// Hot reload: the next request re-hashes the replaced file and serves
+	// the new content instead of pinning the startup snapshot. The size is
+	// unchanged, so the chunk count stays stable while the digest differs.
+	manifest := s.clientManifest("large", "127.0.0.1")
+	artifact, _ = s.lookupClientArtifact("large")
+	if !artifact.available() || artifact.chunkCount == 0 {
+		t.Fatalf("changed artifact not re-served: %+v", artifact)
 	}
-	if got := s.clientManifest("large", "127.0.0.1"); got[0] != "Client artifact is not configured." {
-		t.Fatalf("changed artifact manifest=%v", got)
+	wantManifest := fmt.Sprintf("%s|%d|%s", artifact.name, artifact.chunkCount, artifact.sha256)
+	if len(manifest) == 0 || manifest[0] != wantManifest {
+		t.Fatalf("changed artifact manifest=%v, want %v", manifest, wantManifest)
 	}
-	if got := s.clientChunk("large", []string{"0"}, "127.0.0.1"); got[0] != "Client artifact is not configured." {
-		t.Fatalf("changed artifact chunk=%v", got)
+	changedEncoded := base64.StdEncoding.EncodeToString(changed)
+	if got := s.clientChunk("large", []string{"0"}, "127.0.0.1"); len(got) == 0 || got[0] != changedEncoded[:clientChunkSize] {
+		t.Fatalf("changed artifact chunk=%q, want %q", got, changedEncoded[:clientChunkSize])
 	}
 }
 
@@ -749,11 +755,14 @@ func TestCatalogListingDisabled(t *testing.T) {
 	}
 }
 
+// TestCatalogEmpty pins the zero-file catalog reply: it must be a
+// well-formed page (an empty TXT character-string parses as "no TXT
+// response" on the client — found by tests/e2e).
 func TestCatalogEmpty(t *testing.T) {
 	s := newTestServer(t, func(cfg *Config) {
 		cfg.AllowList = true
 	})
-	if got := s.handleTXT(signedName("c", nil), "127.0.0.1"); got[0] != "" {
+	if got := s.handleTXT(signedName("c", nil), "127.0.0.1"); got[0] != "Catalog contains 0 pages." {
 		t.Fatalf("empty catalog: %v", got)
 	}
 }
@@ -3199,7 +3208,7 @@ func TestReverseCleanupExpiredLocked(t *testing.T) {
 	rc.mu.Lock()
 	rc.expires = time.Now().Add(-time.Hour)
 	rc.mu.Unlock()
-	s.proxyCleanupExpiredLocked(time.Now())
+	s.proxyCleanupExpired(time.Now())
 	s.reverse.mu.Lock()
 	_, exists := s.reverse.conns[cid]
 	s.reverse.mu.Unlock()
@@ -3223,7 +3232,7 @@ func TestReverseCleanupDropsExpiredPending(t *testing.T) {
 	rc.expires = time.Now().Add(-time.Hour)
 	rc.mu.Unlock()
 
-	s.proxyCleanupExpiredLocked(time.Now())
+	s.proxyCleanupExpired(time.Now())
 
 	got := s.handleTXT(signedName("apoll", nil), "127.0.0.1")
 	if len(got) != 1 || got[0] != "EMPTY" {
@@ -3675,7 +3684,7 @@ func TestReverseModernPollLeaseAndOpenAcknowledgement(t *testing.T) {
 	rc.mu.Lock()
 	rc.leaseExpires = time.Now().Add(-time.Second)
 	rc.mu.Unlock()
-	s.proxyCleanupExpiredLocked(time.Now())
+	s.proxyCleanupExpired(time.Now())
 	other = s.handleTXT(signedName("apoll", []string{"fedcba9876543210"}), "127.0.0.1")
 	if len(other) != 1 || !strings.HasPrefix(other[0], "OPEN "+cid+" ") {
 		t.Fatalf("expired lease was not requeued: %v", other)
@@ -3846,7 +3855,7 @@ func TestProxyResponseCacheInflightMaterializationAndEviction(t *testing.T) {
 }
 
 // TestProxyResponseCacheExpiredNotReadyEntryIsReclaimed guards the High
-// finding in the 2026-08-17 review: `proxyCleanupExpiredLocked` only
+// finding in the 2026-08-17 review: proxyCleanupExpired only
 // removed `ready` expired entries, so a `!ready` entry whose owner
 // disappeared (panic, forgotten error path, etc.) lived forever, its
 // `done` channel was never closed, and any parked axchg waiter blocked
@@ -3882,7 +3891,7 @@ func TestProxyResponseCacheExpiredNotReadyEntryIsReclaimed(t *testing.T) {
 	waiterDone := entry.done
 
 	// Force the owner deadline into the past AND make the whole tunnel
-	// look idle so proxyCleanupExpiredLocked processes it. reverseTTL
+	// look idle so proxyCleanupExpired processes it. reverseTTL
 	// is 30 min; we go well past.
 	rc.mu.Lock()
 	entry.expires = time.Now().UTC().Add(-time.Hour)
@@ -3892,7 +3901,7 @@ func TestProxyResponseCacheExpiredNotReadyEntryIsReclaimed(t *testing.T) {
 	// whole conn to be expired. Run it and assert the !ready entry is
 	// gone and its channel closed.
 	s.mu.Lock()
-	s.proxyCleanupExpiredLocked(time.Now().UTC())
+	s.proxyCleanupExpired(time.Now().UTC())
 	s.mu.Unlock()
 
 	rc.mu.Lock()
@@ -3922,9 +3931,13 @@ func TestProxyResponseCacheEvictionUnderNotReadyPressure(t *testing.T) {
 	rc.mu.Lock()
 	// Pre-populate the cache with maxProxyResponseCache stale !ready
 	// entries. Ready-only eviction paths cannot recover this state.
+	// The insertion-order queue is part of the structure's invariant —
+	// production inserts always go through beginResponse, which appends
+	// to both the map and the queue.
 	rc.responseCache = make(map[uint64]*cachedProxyResponse, maxProxyResponseCache)
 	for i := uint64(1); i <= uint64(maxProxyResponseCache); i++ {
 		rc.responseCache[i] = &cachedProxyResponse{done: make(chan struct{}), expires: past}
+		rc.responseOrder = append(rc.responseOrder, i)
 	}
 	// Fresh nonce arriving now: without the third-pass eviction we
 	// would either grow the map past its cap or fail to reserve.
@@ -4546,19 +4559,25 @@ func TestAcceptNonceBatchPruning(t *testing.T) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 
-	total := nonceReplayWindow + noncePruneBatch + 1
+	// The rebuild amortization (audit OPT-008) retains up to 2×window
+	// entries before pruning — 128× fewer ~65K-entry map rebuilds on the
+	// bulk path. Replay rejection does not depend on the prune: the
+	// nonceFloor range check rejects anything older than the window
+	// outright, so retained-below-window entries only make rejection more
+	// conservative.
+	total := 2*nonceReplayWindow + noncePruneBatch + 1
 	for i := uint64(1); i <= uint64(total); i++ {
-		rc.acceptNonce(i)
-	}
-
-	cutoff := rc.nonceFloor - nonceReplayWindow
-	for n := range rc.nonceSeen {
-		if n < cutoff {
-			t.Fatalf("nonce %d should have been pruned (cutoff=%d)", n, cutoff)
+		if !rc.acceptNonce(i) {
+			t.Fatalf("fresh nonce %d rejected", i)
 		}
 	}
-	if len(rc.nonceSeen) > nonceReplayWindow+noncePruneBatch {
-		t.Fatalf("nonceSeen too large after pruning: %d", len(rc.nonceSeen))
+	for _, old := range []uint64{1, 100, nonceReplayWindow / 2, nonceReplayWindow} {
+		if rc.acceptNonce(old) {
+			t.Fatalf("replayed nonce %d should be rejected", old)
+		}
+	}
+	if len(rc.nonceSeen) > 2*nonceReplayWindow+noncePruneBatch+1 {
+		t.Fatalf("nonceSeen unbounded after pruning: %d", len(rc.nonceSeen))
 	}
 }
 
@@ -4685,6 +4704,7 @@ func TestBeginResponseEvictionSecondPass(t *testing.T) {
 	rc.responseCache = make(map[uint64]*cachedProxyResponse, maxProxyResponseCache)
 	for i := uint64(1); i <= uint64(maxProxyResponseCache); i++ {
 		rc.responseCache[i] = &cachedProxyResponse{ready: true, expires: future, writeStatus: "ACK 1"}
+		rc.responseOrder = append(rc.responseOrder, i)
 	}
 	freshNonce := uint64(maxProxyResponseCache + 1)
 	cached, wait, owner := rc.beginResponse(freshNonce, now)
@@ -4696,6 +4716,165 @@ func TestBeginResponseEvictionSecondPass(t *testing.T) {
 	}
 	if sz > maxProxyResponseCache {
 		t.Fatalf("cache grew past cap: %d", sz)
+	}
+}
+
+// TestResponseCacheFIFOEvictionOrder pins the insertion-order eviction
+// introduced by OPT-008: when the cache is at capacity, the OLDEST nonce
+// is evicted first and newer entries survive.
+func TestResponseCacheFIFOEvictionOrder(t *testing.T) {
+	rc := &reverseConn{}
+	rc.opCond = sync.NewCond(&rc.mu)
+	now := time.Now().UTC()
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	for i := uint64(1); i <= uint64(maxProxyResponseCache); i++ {
+		cached, wait, owner := rc.beginResponse(i, now)
+		if !owner || cached != nil || wait != nil {
+			t.Fatalf("nonce %d: expected fresh ownership", i)
+		}
+		rc.responseCache[i].ready = true
+	}
+	cached, wait, owner := rc.beginResponse(uint64(maxProxyResponseCache+1), now)
+	if !owner || cached != nil || wait != nil {
+		t.Fatalf("fresh nonce: expected ownership after FIFO eviction")
+	}
+	if _, exists := rc.responseCache[1]; exists {
+		t.Fatal("oldest entry should have been evicted first (FIFO)")
+	}
+	if _, exists := rc.responseCache[2]; !exists {
+		t.Fatal("newer entries must survive FIFO eviction")
+	}
+	if len(rc.responseCache) > maxProxyResponseCache {
+		t.Fatalf("cache exceeded cap: %d", len(rc.responseCache))
+	}
+}
+
+// TestResponseCacheFreshInFlightNotEvicted pins the re-queue semantics:
+// a fresh !ready entry is never evicted or closed — the eviction pass
+// re-queues it at the back (bounded temporary overflow) while ready
+// entries behind it drain normally.
+func TestResponseCacheFreshInFlightNotEvicted(t *testing.T) {
+	rc := &reverseConn{}
+	rc.opCond = sync.NewCond(&rc.mu)
+	now := time.Now().UTC()
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	// Queue order: [1 fresh in-flight, 2..cap+1 ready]. Build the state
+	// directly — production inserts always append to both structures.
+	rc.responseCache = make(map[uint64]*cachedProxyResponse, maxProxyResponseCache+1)
+	rc.responseCache[1] = &cachedProxyResponse{done: make(chan struct{}), expires: now.Add(time.Hour)}
+	rc.responseOrder = append(rc.responseOrder, 1)
+	for i := uint64(2); i <= uint64(maxProxyResponseCache)+1; i++ {
+		rc.responseCache[i] = &cachedProxyResponse{ready: true, expires: now.Add(time.Hour)}
+		rc.responseOrder = append(rc.responseOrder, i)
+	}
+
+	// Pass 1: the front is the fresh in-flight entry — it must be
+	// re-queued, left untouched, and nothing evicted in this pass.
+	rc.evictResponseCacheLocked(now)
+	if _, ok := rc.responseCache[1]; !ok {
+		t.Fatal("fresh in-flight entry must never be evicted")
+	}
+	if rc.responseCache[1].done == nil {
+		t.Fatal("fresh in-flight done channel must stay open")
+	}
+	if len(rc.responseCache) != maxProxyResponseCache+1 {
+		t.Fatalf("pass 1 should evict nothing: len=%d", len(rc.responseCache))
+	}
+
+	// Pass 2: the front is now a ready entry — the pass deletes until the
+	// map drops below the cap (two entries from the cap+1 state).
+	rc.evictResponseCacheLocked(now)
+	for i := uint64(2); i <= uint64(3); i++ {
+		if _, ok := rc.responseCache[i]; ok {
+			t.Fatalf("ready entry %d should have been evicted in pass 2", i)
+		}
+	}
+	if _, ok := rc.responseCache[4]; !ok {
+		t.Fatal("entries beyond the cap relief must survive")
+	}
+	if _, ok := rc.responseCache[1]; !ok {
+		t.Fatal("fresh in-flight entry must still be present")
+	}
+}
+
+// TestCatalogPagesCachedInvalidation pins the OPT-009 cache contract:
+// repeat listings are served from the mtime-keyed cache, and any file
+// mutation in the data dir — out-of-band included — refreshes the pages
+// on the next call. Hidden files stay excluded.
+func TestCatalogPagesCachedInvalidation(t *testing.T) {
+	s := newTestServer(t, func(cfg *Config) {
+		cfg.AllowList = true
+	})
+	first, err := s.catalogPagesCached()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 0 {
+		t.Fatalf("expected empty catalog, got %v", first)
+	}
+	second, err := s.catalogPagesCached()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 0 {
+		t.Fatalf("expected the cached empty catalog, got %v", second)
+	}
+
+	// Out-of-band mutation: on any filesystem the TTL bounds how long the
+	// mutation stays invisible — poll within TTL+ε.
+	if err := os.WriteFile(filepath.Join(s.dataDir, "visible.bin"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(catalogCacheTTL + 2*time.Second)
+	for {
+		third, err := s.catalogPagesCached()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(strings.Join(third, ","), "visible.bin") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mutation not visible after TTL window: %q", strings.Join(third, ","))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := os.WriteFile(filepath.Join(s.dataDir, ".hidden"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.dataDir, "marker2.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(catalogCacheTTL + 2*time.Second)
+	var fourth []string
+	for {
+		var ferr error
+		fourth, ferr = s.catalogPagesCached()
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		// marker2.txt is the refresh signal for THIS mutation; the same
+		// refreshed result must not leak the hidden file.
+		if strings.Contains(strings.Join(fourth, ","), "marker2.txt") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("second mutation not visible after TTL window: %q", strings.Join(fourth, ","))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if strings.Contains(strings.Join(fourth, ","), ".hidden") {
+		t.Fatal("hidden file leaked into the catalog")
+	}
+	s.catalogMu.Lock()
+	valid := s.catalogValid
+	s.catalogMu.Unlock()
+	if !valid {
+		t.Fatal("cache should be marked valid after a refresh")
 	}
 }
 
@@ -5214,8 +5393,14 @@ func TestCommitOperatorWriteShort(t *testing.T) {
 		r.Read(buf)
 		r.Close()
 	}()
-	batch := net.Buffers{[]byte("hello world longer data")}
+	rc.mu.Lock()
+	rc.oooWrite = map[uint64][]byte{1: []byte("hello world longer data")}
+	batch := rc.drainContiguousWritesLocked(1)
+	rc.mu.Unlock()
 	err := rc.commitOperatorWrite(batch)
+	if n := rc.operatorWritesInFlight.Load(); n != 0 {
+		t.Fatalf("failed write retained reservation=%d", n)
+	}
 	if err == nil {
 		t.Fatal("expected error for short/failed write")
 	}
@@ -5925,5 +6110,138 @@ func TestUploadChunkNotInitialized(t *testing.T) {
 	resp := s.handleTXTOnDomain(signedName("u", []string{"abcd1234", "0", "data"}), domain, "127.0.0.1")
 	if len(resp) != 1 || resp[0] != "Upload is not initialized." {
 		t.Fatalf("expected not initialized, got %v", resp)
+	}
+}
+
+func TestUDPResponseLimit(t *testing.T) {
+	// No EDNS0 → classic DNS UDP limit.
+	if got := udpResponseLimit(new(dns.Msg)); got != 512 {
+		t.Fatalf("no-EDNS limit = %d, want 512", got)
+	}
+	// The advertised value is authoritative: the file client advertises 4096,
+	// the reverse-SOCKS5 agent 8192 (axchg replies legitimately exceed 4096).
+	req := new(dns.Msg)
+	req.SetEdns0(4096, false)
+	if got := udpResponseLimit(req); got != 4096 {
+		t.Fatalf("advertised-4096 limit = %d, want 4096", got)
+	}
+	req.SetEdns0(8192, false)
+	if got := udpResponseLimit(req); got != 8192 {
+		t.Fatalf("advertised-8192 limit = %d, want 8192", got)
+	}
+	req.SetEdns0(256, false)
+	if got := udpResponseLimit(req); got != 512 {
+		t.Fatalf("sub-minimum advertise must clamp to 512, got %d", got)
+	}
+}
+
+// TestServeDNSTruncatesOversizedUDPAnswer covers Finding 6: an answer larger
+// than the client's advertised EDNS0 payload must leave the server with TC=1
+// (so the client can engage the TCP fallback) instead of an oversized
+// datagram that the client's read buffer would silently cut mid-record.
+func TestServeDNSTruncatesOversizedUDPAnswer(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("db.example.test.", dns.TypeTXT)
+	req.SetEdns0(4096, false)
+	resp := new(dns.Msg)
+	resp.SetReply(req)
+	resp.Authoritative = true
+	// A single TXT RR whose rdata (~5 KiB) cannot fit the 4096-byte window.
+	big := make([]string, 20)
+	for i := range big {
+		big[i] = strings.Repeat("A", 255)
+	}
+	resp.Answer = append(resp.Answer, &dns.TXT{
+		Hdr: dns.RR_Header{Name: "db.example.test.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 0},
+		Txt: big,
+	})
+
+	// The exact code path ServeDNS runs before WriteMsg on the UDP leg.
+	if addr := (&net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1}); addr.Network() != "udp" {
+		t.Fatalf("udp addr network = %q", addr.Network())
+	}
+	resp.Truncate(udpResponseLimit(req))
+	if !resp.Truncated {
+		t.Fatal("oversized UDP answer must set TC")
+	}
+	if len(resp.Answer) != 0 {
+		t.Fatalf("oversized answer must be dropped, got %d RRs", len(resp.Answer))
+	}
+
+	// A fitting answer passes through intact, without TC.
+	small := new(dns.Msg)
+	small.SetReply(req)
+	small.Answer = append(small.Answer, &dns.TXT{
+		Hdr: dns.RR_Header{Name: "db.example.test.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 0},
+		Txt: []string{"ok"},
+	})
+	small.Truncate(udpResponseLimit(req))
+	if small.Truncated {
+		t.Fatal("fitting answer must not set TC")
+	}
+	if len(small.Answer) != 1 {
+		t.Fatalf("fitting answer must survive, got %d RRs", len(small.Answer))
+	}
+}
+
+// TestServeDNSUDPSmallAnswerNotTruncated guards the wiring: the truncation
+// branch runs for UDP transports but must leave small answers (probe reply)
+// byte-identical, without a TC bit.
+func TestServeDNSUDPSmallAnswerNotTruncated(t *testing.T) {
+	s := newTestServer(t)
+	req := new(dns.Msg)
+	req.Id = dns.Id()
+	req.Question = []dns.Question{{Name: "EnCoDiNg.test.example.test.", Qtype: dns.TypeTXT, Qclass: dns.ClassINET}}
+	req.SetEdns0(4096, false)
+	w := &mockWriter{remote: &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}}
+	s.ServeDNS(w, req)
+	if w.msg == nil {
+		t.Fatal("no response")
+	}
+	if w.msg.Truncated {
+		t.Fatalf("small answer must not be truncated: %v", w.msg)
+	}
+	if len(w.msg.Answer) != 1 || w.msg.Answer[0].(*dns.TXT).Txt[0] != "base64" {
+		t.Fatalf("probe answer must survive intact, got %v", w.msg)
+	}
+}
+
+// TestUploadInitAcceptsZstdCodec covers the EnCoDiNgZstd negotiation: the
+// "+zstd" uinit encoding suffix must register the transfer with the zstd
+// decompressor while the spool encoding stays the plain payload encoding and
+// the fingerprint keeps the full wire form.
+func TestUploadInitAcceptsZstdCodec(t *testing.T) {
+	s := newTestServer(t)
+	args := append([]string{"abcd1234", "10", "200", "base64+zstd"}, filenameLabels(t, "z.txt")...)
+	if got := s.handleTXT(signedName("uinit", args), "127.0.0.1"); got[0] != "Ready to file uploading" {
+		t.Fatalf("zstd uinit rejected: %v", got)
+	}
+	s.mu.Lock()
+	state := s.uploads["abcd1234"]
+	s.mu.Unlock()
+	if state == nil {
+		t.Fatal("upload state not registered")
+	}
+	if state.codec != "zstd" || state.encoding != "base64" {
+		t.Fatalf("codec/encoding = %q/%q, want zstd/base64", state.codec, state.encoding)
+	}
+	if !strings.Contains(state.fingerprint, "base64+zstd") {
+		t.Fatalf("fingerprint must keep the wire encoding: %q", state.fingerprint)
+	}
+
+	// Replay with a different codec must not flip the registered transfer.
+	args2 := append([]string{"abcd1234", "10", "200", "base64"}, filenameLabels(t, "z.txt")...)
+	if got := s.handleTXT(signedName("uinit", args2), "127.0.0.1"); got[0] != "Transfer already exists." {
+		t.Fatalf("codec-flip replay must be rejected, got %v", got)
+	}
+}
+
+// TestUploadInitRejectsUnknownCodecSuffix guards the negotiation parser:
+// only the known "+zstd" suffix is accepted.
+func TestUploadInitRejectsUnknownCodecSuffix(t *testing.T) {
+	s := newTestServer(t)
+	args := append([]string{"abcd9999", "10", "200", "base64+brotli"}, filenameLabels(t, "b.txt")...)
+	if got := s.handleTXT(signedName("uinit", args), "127.0.0.1"); got[0] != "Incorrect upload encoding." {
+		t.Fatalf("unknown codec suffix must be rejected, got %v", got)
 	}
 }

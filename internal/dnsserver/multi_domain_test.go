@@ -61,9 +61,11 @@ func TestMultiDomainServerAcceptsShardSuffix(t *testing.T) {
 				t.Fatalf("shard %s: suffix rejected by parseCommand — hasAnyDomainSuffix should have picked it up", shard)
 			}
 			// Empty catalog for a fresh data dir — the concrete happy-path
-			// reply. If somebody flips DataDir defaults, this expectation
-			// changes, but the auth/suffix mechanics are what we're pinning.
-			if resp[0] != "" {
+			// reply (a bare empty TXT parses as "no TXT response" on the
+			// client, so the server answers with a zero-page catalog
+			// instead — found by tests/e2e). The auth/suffix mechanics are
+			// what we're pinning here.
+			if resp[0] != "Catalog contains 0 pages." {
 				t.Fatalf("shard %s: unexpected reply %q", shard, resp[0])
 			}
 		})
@@ -100,10 +102,10 @@ func TestMultiDomainServerRejectsForeignSuffix(t *testing.T) {
 // suffix un-stripped and the args parsed into garbage.
 func TestParseCommandCaseInsensitiveSuffix(t *testing.T) {
 	cases := []struct {
-		name         string
-		qname        string
-		wantCmd      string
-		wantLastArg  string
+		name        string
+		qname       string
+		wantCmd     string
+		wantLastArg string
 	}{
 		{"lowercase", "sid.1.d.example.test.", "d", "1"},
 		{"upper-suffix", "sid.1.d.EXAMPLE.TEST.", "d", "1"},

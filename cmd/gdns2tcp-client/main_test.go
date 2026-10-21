@@ -833,10 +833,10 @@ func TestValidateDownloadShapeAndSpoolReadErrors(t *testing.T) {
 	if _, err := f.WriteString("abc"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readSpoolChunk(f, 10, 4); err == nil {
+	if _, err := readSpoolChunk(f, 10, 4, nil); err == nil {
 		t.Fatal("out-of-range spool read succeeded")
 	}
-	if _, err := readSpoolChunk(f, 0, 0); err == nil {
+	if _, err := readSpoolChunk(f, 0, 0, nil); err == nil {
 		t.Fatal("zero-size spool read succeeded")
 	}
 	if _, err := fileSHA256(filepath.Join(t.TempDir(), "missing")); err == nil {

@@ -1,4 +1,8 @@
-package clihelp
+package clihelp_test
+
+import (
+	"gdns2tcp/internal/clihelp"
+)
 
 import (
 	"bytes"
@@ -8,9 +12,9 @@ import (
 
 func TestPrintFormatsGroupsLongFlagsMultilineAndNotes(t *testing.T) {
 	var out bytes.Buffer
-	Print(&out, "tool", "-domain <zone>", []string{"tool -domain example.test"}, []Group{
+	clihelp.Print(&out, "tool", "-domain <zone>", []string{"tool -domain example.test"}, []clihelp.Group{
 		{Title: "Empty"},
-		{Title: "Options", Flags: []Flag{
+		{Title: "Options", Flags: []clihelp.Flag{
 			{Names: "-short", Description: "one line"},
 			{Names: "-this-option-name-is-deliberately-longer-than-thirty-four", Description: "first\nsecond"},
 		}},
@@ -28,7 +32,7 @@ func TestPrintFormatsGroupsLongFlagsMultilineAndNotes(t *testing.T) {
 
 func TestPrintMinimalPage(t *testing.T) {
 	var out bytes.Buffer
-	Print(&out, "tool", "command", nil, nil, nil)
+	clihelp.Print(&out, "tool", "command", nil, nil, nil)
 	if got := out.String(); got != "Usage:\n  tool command\n" {
 		t.Fatalf("minimal output=%q", got)
 	}

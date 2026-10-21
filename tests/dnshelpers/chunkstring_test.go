@@ -1,4 +1,8 @@
-package dnshelpers
+package dnshelpers_test
+
+import (
+	"gdns2tcp/internal/dnshelpers"
+)
 
 import (
 	"strings"
@@ -9,7 +13,7 @@ import (
 // the pre-sized allocation for a make([]string, 0) — resulting in slice
 // growth reallocations on every call.
 func TestChunkStringZeroCap(t *testing.T) {
-	got := ChunkString("abcdefghij", 3)
+	got := dnshelpers.ChunkString("abcdefghij", 3)
 	want := []string{"abc", "def", "ghi", "j"}
 	if len(got) != len(want) {
 		t.Fatalf("len: got %d want %d (%v)", len(got), len(want), got)
@@ -24,10 +28,10 @@ func TestChunkStringZeroCap(t *testing.T) {
 // TestChunkStringInvalidSize returns nil for size <= 0. A regression that
 // panics on the boundary would break several downstream callers.
 func TestChunkStringInvalidSize(t *testing.T) {
-	if got := ChunkString("abc", 0); got != nil {
+	if got := dnshelpers.ChunkString("abc", 0); got != nil {
 		t.Fatalf("size=0: expected nil, got %v", got)
 	}
-	if got := ChunkString("abc", -1); got != nil {
+	if got := dnshelpers.ChunkString("abc", -1); got != nil {
 		t.Fatalf("size=-1: expected nil, got %v", got)
 	}
 }
@@ -37,7 +41,7 @@ func TestChunkStringInvalidSize(t *testing.T) {
 // last few bytes of every axchg-write payload.
 func TestChunkStringFitsExactly(t *testing.T) {
 	in := strings.Repeat("x", 60)
-	got := ChunkString(in, 20)
+	got := dnshelpers.ChunkString(in, 20)
 	if len(got) != 3 {
 		t.Fatalf("want 3 chunks, got %d", len(got))
 	}
@@ -54,6 +58,6 @@ func BenchmarkChunkString(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		_ = ChunkString(in, 63)
+		_ = dnshelpers.ChunkString(in, 63)
 	}
 }

@@ -1,4 +1,8 @@
-package proxy
+package proxy_test
+
+import (
+	"gdns2tcp/internal/proxy"
+)
 
 import (
 	"bytes"
@@ -15,19 +19,19 @@ func FuzzSealOpenRoundTrip(f *testing.F) {
 	f.Fuzz(func(t *testing.T, plaintext []byte, seq uint64) {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Fatalf("SealChunk/OpenChunk паника: %v", r)
+				t.Fatalf("proxy.SealChunk/proxy.OpenChunk паника: %v", r)
 			}
 		}()
 
-		aead, err := SessionAEAD("testsecret", "abcdef0123456789")
+		aead, err := proxy.SessionAEAD("testsecret", "abcdef0123456789")
 		if err != nil {
-			t.Fatalf("SessionAEAD ошибка: %v", err)
+			t.Fatalf("proxy.SessionAEAD ошибка: %v", err)
 		}
 
-		ciphertext := SealChunk(aead, DirClientToServer, seq, plaintext)
-		decrypted, err := OpenChunk(aead, DirClientToServer, seq, ciphertext)
+		ciphertext := proxy.SealChunk(aead, proxy.DirClientToServer, seq, plaintext)
+		decrypted, err := proxy.OpenChunk(aead, proxy.DirClientToServer, seq, ciphertext)
 		if err != nil {
-			t.Fatalf("OpenChunk ошибка: %v", err)
+			t.Fatalf("proxy.OpenChunk ошибка: %v", err)
 		}
 
 		if !bytes.Equal(plaintext, decrypted) {
@@ -46,17 +50,17 @@ func FuzzOpenChunkMalformed(f *testing.F) {
 	f.Fuzz(func(t *testing.T, ciphertext []byte) {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Fatalf("OpenChunk паника: %v", r)
+				t.Fatalf("proxy.OpenChunk паника: %v", r)
 			}
 		}()
 
-		aead, err := SessionAEAD("testsecret", "abcdef0123456789")
+		aead, err := proxy.SessionAEAD("testsecret", "abcdef0123456789")
 		if err != nil {
-			t.Fatalf("SessionAEAD ошибка: %v", err)
+			t.Fatalf("proxy.SessionAEAD ошибка: %v", err)
 		}
 
 		// Не должно паниковать; для мусорных данных ожидается ошибка.
-		_, _ = OpenChunk(aead, DirClientToServer, 0, ciphertext)
+		_, _ = proxy.OpenChunk(aead, proxy.DirClientToServer, 0, ciphertext)
 	})
 }
 
@@ -72,20 +76,20 @@ func FuzzValidCID(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string) {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Fatalf("ValidCID паника: %v", r)
+				t.Fatalf("proxy.ValidCID паника: %v", r)
 			}
 		}()
 
-		ok := ValidCID(s)
+		ok := proxy.ValidCID(s)
 		if ok {
 			// Если ValidCID вернул true, проверяем инварианты:
 			// длина 16, все символы из [0-9a-f].
 			if len(s) != 16 {
-				t.Fatalf("ValidCID(true) но длина %d != 16", len(s))
+				t.Fatalf("proxy.ValidCID(true) но длина %d != 16", len(s))
 			}
 			for _, c := range s {
 				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-					t.Fatalf("ValidCID(true) но символ %q недопустим", c)
+					t.Fatalf("proxy.ValidCID(true) но символ %q недопустим", c)
 				}
 			}
 		}
@@ -100,7 +104,7 @@ func FuzzEncodeDecodeTarget(f *testing.F) {
 	f.Fuzz(func(t *testing.T, host string, port int) {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Fatalf("EncodeTarget/DecodeTarget паника: %v", r)
+				t.Fatalf("proxy.EncodeTarget/proxy.DecodeTarget паника: %v", r)
 			}
 		}()
 
@@ -109,14 +113,14 @@ func FuzzEncodeDecodeTarget(f *testing.F) {
 			return
 		}
 
-		labels, err := EncodeTarget(host, port)
+		labels, err := proxy.EncodeTarget(host, port)
 		if err != nil {
-			t.Fatalf("EncodeTarget(%q, %d) ошибка: %v", host, port, err)
+			t.Fatalf("proxy.EncodeTarget(%q, %d) ошибка: %v", host, port, err)
 		}
 
-		gotHost, gotPort, err := DecodeTarget(labels)
+		gotHost, gotPort, err := proxy.DecodeTarget(labels)
 		if err != nil {
-			t.Fatalf("DecodeTarget(%v) ошибка: %v", labels, err)
+			t.Fatalf("proxy.DecodeTarget(%v) ошибка: %v", labels, err)
 		}
 
 		if gotHost != host || gotPort != port {
@@ -135,11 +139,11 @@ func FuzzDecodeTarget(f *testing.F) {
 	f.Fuzz(func(t *testing.T, joined string) {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Fatalf("DecodeTarget паника: %v", r)
+				t.Fatalf("proxy.DecodeTarget паника: %v", r)
 			}
 		}()
 		labels := strings.Split(joined, ".")
-		DecodeTarget(labels)
+		proxy.DecodeTarget(labels)
 	})
 }
 
@@ -156,16 +160,16 @@ func FuzzCompressDecompress(f *testing.F) {
 			}
 		}()
 
-		comp, err := GetCompressor()
+		comp, err := proxy.GetCompressor()
 		if err != nil {
-			t.Fatalf("GetCompressor ошибка: %v", err)
+			t.Fatalf("proxy.GetCompressor ошибка: %v", err)
 		}
 
 		// Проверяем roundtrip: Encode -> Decode.
 		encoded := comp.Encode(data)
 		decoded, err := comp.Decode(encoded)
 		if err != nil {
-			t.Fatalf("Decode ошибка: %v", err)
+			t.Fatalf("proxy.Decode ошибка: %v", err)
 		}
 
 		if !bytes.Equal(data, decoded) {
@@ -191,7 +195,7 @@ func FuzzBufPool(f *testing.F) {
 	f.Fuzz(func(t *testing.T, size int) {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Fatalf("GetBuf/PutBuf паника: %v", r)
+				t.Fatalf("proxy.GetBuf/proxy.PutBuf паника: %v", r)
 			}
 		}()
 
@@ -200,15 +204,15 @@ func FuzzBufPool(f *testing.F) {
 			return
 		}
 
-		bp := GetBuf(size)
+		bp := proxy.GetBuf(size)
 		if bp == nil {
-			t.Fatal("GetBuf вернул nil")
+			t.Fatal("proxy.GetBuf вернул nil")
 		}
 
 		if len(*bp) != size {
-			t.Fatalf("GetBuf(%d) вернул буфер длины %d", size, len(*bp))
+			t.Fatalf("proxy.GetBuf(%d) вернул буфер длины %d", size, len(*bp))
 		}
 
-		PutBuf(bp)
+		proxy.PutBuf(bp)
 	})
 }

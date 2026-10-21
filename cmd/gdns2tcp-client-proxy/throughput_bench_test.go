@@ -3,8 +3,8 @@
 // Reverse-SOCKS5 throughput matrix (agent ↔ server DNS + operator SOCKS5).
 // Opt-in behind the bench_e2e tag; run with:
 //
-//   go test -tags bench_e2e -run TestReverseSocksThroughput -v -timeout 30m \
-//       ./cmd/gdns2tcp-client-proxy
+//	go test -tags bench_e2e -run TestReverseSocksThroughput -v -timeout 30m \
+//	    ./cmd/gdns2tcp-client-proxy
 //
 // Uses the existing testBulkEcho helper: the operator writes N bytes into
 // SOCKS, upstream echoes them back, operator reads N bytes. Bidirectional

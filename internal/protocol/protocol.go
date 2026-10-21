@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -117,24 +119,94 @@ func CurrentTimestamp(now time.Time) string {
 	return strconv.FormatInt(now.UTC().Unix()/60, 10)
 }
 
-func AuthToken(secret, domain, command, timestamp string, args []string) string {
-	cmd := command
-	if hasUpper(cmd) {
-		cmd = strings.ToLower(cmd)
-	}
-	parts := []string{AuthVersion, AuthDomain(domain), cmd, timestamp}
-	for _, a := range args {
-		if hasUpper(a) {
-			a = strings.ToLower(a)
+// authTokenPool recycles the HMAC hasher and the message-construction
+// buffer. AuthToken runs once per DNS query on both the client (sign) and
+// the server (verify); hmac.New allocates a full block schedule per call
+// and the previous strings.Join built two intermediate allocations per
+// query. The pool entry is keyed by secret — the overwhelmingly common
+// case is one secret per process — so the hasher is reused across every
+// query. Mirrors the hmacPool pattern in session.go.
+type authTokenEntry struct {
+	h      hash.Hash
+	secret string
+	msg    []byte
+	ok     bool
+}
+
+var authTokenPool = sync.Pool{
+	New: func() any { return &authTokenEntry{} },
+}
+
+// appendLowerArg appends s to dst applying the exact normalization
+// AuthToken has always applied to commands and args:
+// `if hasUpper(s) { s = strings.ToLower(s) }`.
+// Pure-ASCII input (the only case on real wire traffic — DNS labels,
+// base32/base64 payloads, hex sids) is lowercased byte-wise with no
+// allocation, matching strings.ToLower's own ASCII fast path; anything
+// non-ASCII falls back to strings.ToLower so the Unicode behavior stays
+// byte-for-byte identical to the previous implementation.
+func appendLowerArg(dst []byte, s string) []byte {
+	hasUpperByte := false
+	pureASCII := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			hasUpperByte = true
 		}
-		parts = append(parts, a)
+		if c >= utf8.RuneSelf {
+			pureASCII = false
+		}
 	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(strings.Join(parts, "|")))
-	sum := mac.Sum(nil)
+	if !hasUpperByte {
+		return append(dst, s...)
+	}
+	if pureASCII {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			dst = append(dst, c)
+		}
+		return dst
+	}
+	return append(dst, strings.ToLower(s)...)
+}
+
+func AuthToken(secret, domain, command, timestamp string, args []string) string {
+	e := authTokenPool.Get().(*authTokenEntry)
+	if !e.ok || e.secret != secret {
+		e.h = hmac.New(sha256.New, []byte(secret))
+		e.secret = secret
+		e.ok = true
+	} else {
+		e.h.Reset()
+	}
+	// Build the exact message the previous implementation produced —
+	// strings.Join(lower(parts), "|") — without the intermediate
+	// []string and joined-string allocations. AuthVersion, the
+	// AuthDomain output and the timestamp are appended as-is (they were
+	// never lowercased); commands and args go through appendLowerArg.
+	msg := e.msg[:0]
+	msg = append(msg, AuthVersion...)
+	msg = append(msg, '|')
+	msg = append(msg, AuthDomain(domain)...)
+	msg = append(msg, '|')
+	msg = appendLowerArg(msg, command)
+	msg = append(msg, '|')
+	msg = append(msg, timestamp...)
+	for _, a := range args {
+		msg = append(msg, '|')
+		msg = appendLowerArg(msg, a)
+	}
+	e.msg = msg
+	e.h.Write(msg)
+	var sum [sha256.Size]byte
+	digest := e.h.Sum(sum[:0])
+	authTokenPool.Put(e)
 	// 16 bytes (128 bits) is sufficient for a MAC used as a single-use
 	// per-minute token and keeps the DNS label short.
-	return base32LowerNoPadding.EncodeToString(sum[:16])
+	return base32LowerNoPadding.EncodeToString(digest[:16])
 }
 
 // VerifyAuthWindowMinutes is the clock-drift tolerance VerifyAuth accepts

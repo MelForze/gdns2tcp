@@ -1734,6 +1734,15 @@ function Test-Gdns2Tcp {
         throw "Server did not return a supported upload encoding: $response"
     }
     Write-Log -Level 'INFO' -Message "Server selected $response upload encoding."
+    if (-not [string]::IsNullOrWhiteSpace($Pass)) {
+        # The encoding probe is deliberately unauthenticated so a fresh host
+        # can probe before it has the shared secret, which means Test mode
+        # cannot catch a mistyped -Pass. Say so explicitly (mirrors the Go
+        # client's -test note): a green Test against a wrong -Pass otherwise
+        # reads as credential validation and only surfaces as "Authentication
+        # failed." on the first authenticated command.
+        Write-Log -Level 'INFO' -Message "note: Test mode does not validate the password; run -Mode List to verify credentials."
+    }
     return $response
 }
 

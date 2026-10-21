@@ -31,3 +31,7 @@ dist/
 /gdns2tcp-client-proxy
 /gdns2tcp-client-proxy.exe
 servers/
+
+# Session shell artifacts
+nohup.out
+agent.md

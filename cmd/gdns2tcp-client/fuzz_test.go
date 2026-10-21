@@ -15,11 +15,11 @@ func FuzzParseTXTResponse(f *testing.F) {
 	// имя=root, type=TXT, class=IN, TTL=0, RDLEN=6, строка "Hello".
 	good := make([]byte, 12)
 	binary.BigEndian.PutUint16(good[0:2], 0xABCD)
-	good[2] = 0x80 // QR=1
+	good[2] = 0x80                           // QR=1
 	binary.BigEndian.PutUint16(good[6:8], 1) // ANCOUNT=1
 	txt := append([]byte(nil), good...)
 	txt = append(txt, 0)                          // имя = root
-	txt = append(txt, 0, 16, 0, 1, 0, 0, 0, 0)   // type=TXT, class=IN, TTL=0
+	txt = append(txt, 0, 16, 0, 1, 0, 0, 0, 0)    // type=TXT, class=IN, TTL=0
 	txt = append(txt, 0, 6)                       // RDLEN=6
 	txt = append(txt, 5, 'H', 'e', 'l', 'l', 'o') // char-string "Hello"
 	f.Add(txt, uint16(0xABCD))
@@ -60,14 +60,14 @@ func FuzzParseTXTResponse(f *testing.F) {
 	withQ := make([]byte, 12)
 	binary.BigEndian.PutUint16(withQ[0:2], 50)
 	withQ[2] = 0x80
-	binary.BigEndian.PutUint16(withQ[4:6], 1) // QDCOUNT=1
-	binary.BigEndian.PutUint16(withQ[6:8], 1) // ANCOUNT=1
+	binary.BigEndian.PutUint16(withQ[4:6], 1)  // QDCOUNT=1
+	binary.BigEndian.PutUint16(withQ[6:8], 1)  // ANCOUNT=1
 	withQ = append(withQ, 3, 'f', 'o', 'o', 0) // qname = foo.
 	withQ = append(withQ, 0, 16, 0, 1)         // qtype=TXT, qclass=IN
-	withQ = append(withQ, 0)                    // answer name = root
+	withQ = append(withQ, 0)                   // answer name = root
 	withQ = append(withQ, 0, 16, 0, 1, 0, 0, 0, 0)
-	withQ = append(withQ, 0, 4)                    // RDLEN=4
-	withQ = append(withQ, 3, 'a', 'b', 'c')       // char-string "abc"
+	withQ = append(withQ, 0, 4)             // RDLEN=4
+	withQ = append(withQ, 3, 'a', 'b', 'c') // char-string "abc"
 	f.Add(withQ, uint16(50))
 
 	f.Fuzz(func(t *testing.T, resp []byte, id uint16) {

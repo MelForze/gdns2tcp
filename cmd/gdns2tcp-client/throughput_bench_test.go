@@ -4,8 +4,8 @@
 // dns.Server on loopback:0 (see startEmbeddedServer / startEmbeddedTCPServer).
 // Runs opt-in behind the bench_e2e build tag so `go test ./...` stays cheap.
 //
-//   go test -tags bench_e2e -run TestThroughputMatrix -v -timeout 30m \
-//       ./cmd/gdns2tcp-client
+//	go test -tags bench_e2e -run TestThroughputMatrix -v -timeout 30m \
+//	    ./cmd/gdns2tcp-client
 //
 // Prints a Markdown table to the log at the end.
 package main

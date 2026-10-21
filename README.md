@@ -20,9 +20,32 @@ Every DNS query carries a per-minute HMAC token.
 
 ## Throughput
 
-10 MiB end-to-end throughput over a real VPS (client → authoritative NS
-over the Internet, ~50 ms RTT). Incompressible random fixture; every
-transfer is SHA256-verified.
+10 MiB end-to-end transfers, incompressible random fixture, every
+transfer SHA256-verified.
+
+### Live VPS deployment benchmark (2026-10-19, RTT 3.2 ms)
+
+Live authoritative deployment (delegated NS → the VPS, current
+code). Recursion rows go through 1.1.1.1 (real resolver caps, per-query
+TC→TCP fallback active):
+
+| Direction | Path | Elapsed | Throughput | vs pre-optimization |
+| --- | --- | --- | --- | --- |
+| Download | UDP direct | 6.90s | 12.2 Mbps | ×1.2 |
+| Download | TCP direct (warm server cache) | 0.64s | 131 Mbps | — |
+| Download | UDP via 1.1.1.1 | 19.11s | 4.39 Mbps | **×10.4** |
+| Download | TCP via 1.1.1.1 | 12.24s | 6.85 Mbps | ×2.4 |
+| Upload | UDP direct | 46.82s | 1.79 Mbps | **×7.2** |
+| Upload | TCP direct | 7.49s | 11.20 Mbps | **×21.5** |
+| Upload | UDP via 1.1.1.1 | 230.84s | 0.36 Mbps | ×1.4 (rate-limited by 1.1.1.1) |
+| Upload | TCP via 1.1.1.1 | 209.92s | 0.40 Mbps | ≈1 (1.1.1.1 TCP-limited) |
+| SOCKS5 echo | agent in `-tcp` mode | 165.68s | 1.01 Mbps bidir | ≈1 |
+
+All SHA256-verified. SOCKS echo runs the agent in `-tcp` mode — the
+agent's UDP transport lacks the per-query TC→TCP fallback the file
+client has (roadmap item M4/N-series).
+
+### Pre-optimization baseline (old build, ~50 ms RTT VPS)
 
 | Client                        | Direction | DNS                  | Size   | Elapsed  | Throughput |
 | ----------------------------- | --------- | -------------------- | ------ | -------- | ---------- |
@@ -43,9 +66,47 @@ transfer is SHA256-verified.
 
 - **Direct** — `-ds` points at the authoritative server IP, bypassing recursion.
   **Public resolver** — queries go through 1.1.1.1; most resolvers rate-limit bulk TXT lookups. TCP is ~2–6× faster than UDP through public resolvers.
-- ¹ Public resolver UDP downloads require `-batch 1` (default batch of 14 exceeds the UDP response size through recursion).
-- Downloads use 32 parallel workers × 14-chunk batches. Uploads use 32 parallel workers, one chunk per query, out-of-order delivery.
+- ¹ Through recursion, UDP replies are capped by the resolver's `max-udp-size`
+  (1232 by default on unbound → `-batch 1`…`4` works; `max-udp-size 4096` →
+  batch ≤ 14), and oversized batches are answered with TC — use `-tcp`, which
+  is size-safe at any batch. Direct UDP (`-ds`) is bounded by the client's
+  4096-byte EDNS0 window; batches larger than ~16 are answered with TC=1 as
+  well.
+- Downloads use 64 parallel workers × 14-chunk batches (`-parallelism`, `-batch`). Uploads use up to 64 adaptive workers — an error-rate controller scales concurrency down under resolver rate limiting and each chunk is retried with backoff — one chunk per query, out-of-order delivery.
 - **Proxy** rows are curl through the reverse-SOCKS5 tunnel (operator → server:9050 → DNS → agent → target).
+
+### Current code (loopback benchmark)
+
+The VPS table above predates the optimization pass (per-query buffer
+pools, persistent UDP sockets, adaptive upload parallelism, zstd
+negotiation, per-query TC→TCP fallback, server-side cache batching). The
+opt-in `bench_e2e` harness over loopback (0 ms RTT, 8-core Linux) currently
+measures:
+
+| Suite | Config | Throughput |
+| --- | --- | --- |
+| File download | 100 MiB, UDP direct | 89–125 Mbps (cold → warm) |
+| File upload | 100 MiB, UDP direct | 16–22 Mbps (QNAME-bound by design) |
+| Reverse SOCKS5 echo | 100 MiB, UDP DNS | 92.96 Mbps |
+| Reverse SOCKS5 echo | 100 MiB, TCP DNS | 21.57 Mbps |
+
+100 MiB downloads peak at 26.7 MB RSS (streaming spool design). Full
+measurement history and methodology:
+`audit-artifacts/GDNS2TCP_OPTIMIZATION_REPORT.md`. Reproduce with:
+
+```
+go test -tags bench_e2e -run 'TestThroughputMatrix|TestReverseSocksThroughput' \
+    -v -timeout 30m ./cmd/gdns2tcp-client ./cmd/gdns2tcp-client-proxy
+```
+
+### Client capability matrix
+
+| Feature | `gdns2tcp-client` (Go) | `gdns2tcp-client.ps1` |
+| --- | --- | --- |
+| Transfer compression | gzip or zstd (negotiated per transfer) | gzip |
+| Per-query TC→TCP fallback | yes | WinDNS-managed |
+| Chunk-level retry + adaptive upload parallelism | yes | static |
+| Binary client bootstrap over DNS | yes (served by `-clients-dir`) | yes |
 
 ---
 
@@ -200,6 +261,12 @@ ssh $HOST '~/gdns2tcp/gdns2tcp \
 For ARM64 hosts, replace `linux-amd64` with `linux-arm64`. Add
 `-allow-proxy -socks-listen 0.0.0.0:9050 -socks-no-auth` to enable
 the reverse SOCKS5 tunnel.
+
+Client artifacts (`-clients-dir`) are served with hot reload: files can be
+added to or replaced in the directory while the server is running — the next
+manifest request re-hashes and serves the new bytes, no restart required.
+A missing artifact file in `-clients-dir` only logs a warning at startup;
+the server starts regardless and serves the artifact once the file appears.
 
 ### Multi-domain sharding
 

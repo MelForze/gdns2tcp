@@ -1,4 +1,8 @@
-package protocol
+package protocol_test
+
+import (
+	"gdns2tcp/internal/protocol"
+)
 
 import (
 	"strings"
@@ -14,9 +18,9 @@ func TestSessionMACLowerCaseOutput(t *testing.T) {
 	for i := range key {
 		key[i] = byte(i)
 	}
-	got := SessionMAC(key, "axchg", 42)
+	got := protocol.SessionMAC(key, "axchg", 42)
 	if strings.ToLower(got) != got {
-		t.Fatalf("SessionMAC returned non-lowercase output %q", got)
+		t.Fatalf("protocol.SessionMAC returned non-lowercase output %q", got)
 	}
 }
 
@@ -26,10 +30,10 @@ func TestSessionMACLowerCaseOutput(t *testing.T) {
 // input.
 func TestSessionMACConsistentAcrossCalls(t *testing.T) {
 	var key [32]byte
-	first := SessionMAC(key, "axchg", 1)
+	first := protocol.SessionMAC(key, "axchg", 1)
 	for range 10 {
-		if got := SessionMAC(key, "axchg", 1); got != first {
-			t.Fatalf("SessionMAC not deterministic: first=%q got=%q", first, got)
+		if got := protocol.SessionMAC(key, "axchg", 1); got != first {
+			t.Fatalf("protocol.SessionMAC not deterministic: first=%q got=%q", first, got)
 		}
 	}
 }
@@ -43,9 +47,9 @@ func TestSessionMACSwitchesKeys(t *testing.T) {
 		b[i] = 2
 	}
 	// Interleave to force the pool entry to switch keys back and forth.
-	m1 := SessionMAC(a, "axchg", 0)
-	m2 := SessionMAC(b, "axchg", 0)
-	m3 := SessionMAC(a, "axchg", 0)
+	m1 := protocol.SessionMAC(a, "axchg", 0)
+	m2 := protocol.SessionMAC(b, "axchg", 0)
+	m3 := protocol.SessionMAC(a, "axchg", 0)
 	if m1 == m2 {
 		t.Fatal("different keys produced identical MACs")
 	}
@@ -66,7 +70,7 @@ func BenchmarkSessionMAC(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
-		_ = SessionMAC(key, "axchg", uint64(i))
+		_ = protocol.SessionMAC(key, "axchg", uint64(i))
 	}
 }
 
@@ -75,10 +79,10 @@ func BenchmarkSessionMAC(b *testing.B) {
 // the strings.ToLower allocation entirely.
 func BenchmarkVerifySessionMAC(b *testing.B) {
 	var key [32]byte
-	mac := SessionMAC(key, "axchg", 1)
+	mac := protocol.SessionMAC(key, "axchg", 1)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		_ = VerifySessionMAC(key, "axchg", 1, mac)
+		_ = protocol.VerifySessionMAC(key, "axchg", 1, mac)
 	}
 }

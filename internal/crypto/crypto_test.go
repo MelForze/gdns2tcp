@@ -399,8 +399,29 @@ func TestProtectFileDstDirNotWritable(t *testing.T) {
 	if err := os.MkdirAll(roDir, 0o555); err != nil {
 		t.Fatal(err)
 	}
+	// Unix root can bypass these mode bits; Windows does not implement
+	// write denial with chmod(0555). Only assert it when the OS enforces it.
+	if probe, err := os.CreateTemp(roDir, ".write-probe-"); err == nil {
+		_ = probe.Close()
+		_ = os.Remove(probe.Name())
+		t.Skip("current user/filesystem permits writes despite directory mode 0555")
+	}
 	err := ProtectFile("secret", src, filepath.Join(roDir, "out.gdt"))
 	if err == nil {
 		t.Fatal("expected error for non-writable directory")
+	}
+}
+
+func TestProtectFileDestinationParentIsFile(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.bin")
+	parent := filepath.Join(dir, "not-a-directory")
+	for _, path := range []string{src, parent} {
+		if err := os.WriteFile(path, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ProtectFile("secret", src, filepath.Join(parent, "out.gdt")); err == nil {
+		t.Fatal("destination filesystem error was ignored")
 	}
 }

@@ -390,3 +390,47 @@ func TestDecompressLimitInvalidGzip(t *testing.T) {
 		t.Fatal("expected error for invalid gzip data")
 	}
 }
+
+// TestZstdFileRoundTrip covers the negotiated upload codec end to end at the
+// file level: zstd must shrink compressible input, survive the size limit,
+// and round-trip byte-exactly.
+func TestZstdFileRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.bin")
+	payload := bytes.Repeat([]byte("gdns2tcp zstd round trip "), 4000) // 100 KiB, compressible
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zst := filepath.Join(dir, "src.zst")
+	if err := CompressFileZstd(src, zst); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(zst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() >= int64(len(payload)) {
+		t.Fatalf("zstd did not shrink compressible input: %d bytes", info.Size())
+	}
+
+	out := filepath.Join(dir, "out.bin")
+	n, err := DecompressFileLimitZstd(zst, out, int64(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != int64(len(payload)) {
+		t.Fatalf("round trip size = %d, want %d", n, len(payload))
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("round trip payload mismatch")
+	}
+
+	// The size-limit writer must reject streams over the policy cap.
+	if _, err := DecompressFileLimitZstd(zst, filepath.Join(dir, "over.bin"), 10); err == nil {
+		t.Fatal("expected size-limit rejection")
+	}
+}

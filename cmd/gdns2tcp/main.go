@@ -121,7 +121,7 @@ func run() error {
 		Secret:  secret,
 		DataDir: dataDir,
 		ClientArtifacts: []dnsserver.ClientArtifactConfig{
-			{Alias: "win", Path: filepath.Join(clientsDir, "gdns2tcp-client.ps1"), Required: true},
+			{Alias: "win", Path: filepath.Join(clientsDir, "gdns2tcp-client.ps1")},
 			{Alias: "linux-amd64", Path: filepath.Join(clientsDir, "gdns2tcp-client-linux-amd64")},
 			{Alias: "linux-arm64", Path: filepath.Join(clientsDir, "gdns2tcp-client-linux-arm64")},
 			{Alias: "darwin-amd64", Path: filepath.Join(clientsDir, "gdns2tcp-client-darwin-amd64")},

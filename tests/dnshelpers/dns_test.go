@@ -1,4 +1,8 @@
-package dnshelpers
+package dnshelpers_test
+
+import (
+	"gdns2tcp/internal/dnshelpers"
+)
 
 import "testing"
 
@@ -8,7 +12,7 @@ func TestReserveDNSIDLockedSkipsPendingID(t *testing.T) {
 	nextID := uint16(41)
 	pending := map[uint16]chan []byte{42: existing}
 
-	id, err := ReserveDNSIDLocked(pending, &nextID, ch)
+	id, err := dnshelpers.ReserveDNSIDLocked(pending, &nextID, ch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +29,7 @@ func TestReserveDNSIDLockedWrapsAroundZero(t *testing.T) {
 	nextID := uint16(65535)
 	pending := map[uint16]chan []byte{}
 
-	id, err := ReserveDNSIDLocked(pending, &nextID, ch)
+	id, err := dnshelpers.ReserveDNSIDLocked(pending, &nextID, ch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +45,7 @@ func TestReserveDNSIDLockedExhausted(t *testing.T) {
 	for i := uint16(1); i != 0; i++ {
 		pending[i] = ch
 	}
-	if _, err := ReserveDNSIDLocked(pending, &nextID, ch); err == nil {
+	if _, err := dnshelpers.ReserveDNSIDLocked(pending, &nextID, ch); err == nil {
 		t.Fatal("expected exhaustion error when all ids in use")
 	}
 }
@@ -54,13 +58,13 @@ func TestDeletePendingIfOwnedLocked(t *testing.T) {
 		2: other,
 	}
 
-	DeletePendingIfOwnedLocked(pending, 1, ch)
+	dnshelpers.DeletePendingIfOwnedLocked(pending, 1, ch)
 	if _, ok := pending[1]; ok {
 		t.Fatal("owned entry was not removed")
 	}
-	DeletePendingIfOwnedLocked(pending, 2, ch)
+	dnshelpers.DeletePendingIfOwnedLocked(pending, 2, ch)
 	if pending[2] != other {
 		t.Fatal("un-owned entry was removed")
 	}
-	DeletePendingIfOwnedLocked(pending, 99, ch) // absent key — no-op
+	dnshelpers.DeletePendingIfOwnedLocked(pending, 99, ch) // absent key — no-op
 }

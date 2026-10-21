@@ -1,4 +1,8 @@
-package proxy
+package proxy_test
+
+import (
+	"gdns2tcp/internal/proxy"
+)
 
 import (
 	"bytes"
@@ -8,7 +12,7 @@ import (
 )
 
 func TestCompressorRoundtripCompressible(t *testing.T) {
-	c, err := GetCompressor()
+	c, err := proxy.GetCompressor()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +37,7 @@ func TestCompressorRoundtripCompressible(t *testing.T) {
 // Compressor must detect this and emit the pass-through branch instead of
 // blowing the payload up with a zstd frame header.
 func TestCompressorPassthroughOnRandom(t *testing.T) {
-	c, err := GetCompressor()
+	c, err := proxy.GetCompressor()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +62,7 @@ func TestCompressorPassthroughOnRandom(t *testing.T) {
 }
 
 func TestCompressorRoundtripEmpty(t *testing.T) {
-	c, err := GetCompressor()
+	c, err := proxy.GetCompressor()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +71,7 @@ func TestCompressorRoundtripEmpty(t *testing.T) {
 	// reproduces empty.
 	dec, err := c.Decode(enc)
 	if err != nil {
-		t.Fatalf("Decode empty: %v", err)
+		t.Fatalf("proxy.Decode empty: %v", err)
 	}
 	if len(dec) != 0 {
 		t.Fatalf("expected empty decode, got %d bytes", len(dec))
@@ -75,7 +79,7 @@ func TestCompressorRoundtripEmpty(t *testing.T) {
 }
 
 func TestCompressorDecodeBadInput(t *testing.T) {
-	c, err := GetCompressor()
+	c, err := proxy.GetCompressor()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +95,7 @@ func TestCompressorDecodeBadInput(t *testing.T) {
 }
 
 func BenchmarkCompressorThroughput(b *testing.B) {
-	c, _ := GetCompressor()
+	c, _ := proxy.GetCompressor()
 	src := []byte(strings.Repeat("hello world ", 1024))
 	b.SetBytes(int64(len(src)))
 	b.ResetTimer()

@@ -1,6 +1,7 @@
 package dnsserver
 
 import (
+	"bufio"
 	"container/list"
 	"crypto/sha256"
 	"encoding/base64"
@@ -41,12 +42,12 @@ const (
 	// gzip/GDT2/base64, or about 1.41 million 254-byte TXT chunks.  Keep the
 	// guard above that real worst case; transfer state is now disk-backed, so
 	// this no longer implies a multi-million-element in-memory payload.
-	maxTransferChunks      = 2_000_000
-	maxDownloadBatch       = 32
-	maxConcurrentUploads   = 128
-	transferTTL            = 10 * time.Minute
-	clientTransferTTL  = 10 * time.Minute
-	authFailedResponse = "Authentication failed."
+	maxTransferChunks    = 2_000_000
+	maxDownloadBatch     = 32
+	maxConcurrentUploads = 128
+	transferTTL          = 10 * time.Minute
+	clientTransferTTL    = 10 * time.Minute
+	authFailedResponse   = "Authentication failed."
 )
 
 var dnsToBase64 = strings.NewReplacer("_", "+", "-", "/")
@@ -107,15 +108,28 @@ type Server struct {
 	uploads           map[string]*uploadState
 	uploadCompletions map[string]*uploadCompletion
 
-	downloadCache         map[string]downloadCacheEntry
-	downloadCacheOrder    *list.List
-	downloadCacheIndex    map[string]*list.Element
-	downloadCacheBytes    int64
+	downloadCache      map[string]downloadCacheEntry
+	downloadCacheOrder *list.List
+	downloadCacheIndex map[string]*list.Element
+	downloadCacheBytes int64
+
 	downloadCacheReserved int64
 	downloadCacheBuilds   map[string]*downloadCacheBuild
+	artifactMu            sync.Mutex
+	artifactLocks         map[string]*sync.Mutex
+	artifactReadHook      func(string)
 	clientArtifacts       map[string]clientArtifact
-	clientTransfers       map[string]clientTransfer
-	reverse               *reverseState
+	clientArtifactPaths   map[string]string
+
+	// Catalog cache (audit OPT-009): the TTL bounds listing staleness to
+	// one second on any filesystem — coarse-mtime filesystems included,
+	// which is why validation is time-based rather than mtime-based.
+	catalogMu       sync.Mutex
+	catalogPages    []string
+	catalogAt       time.Time
+	catalogValid    bool
+	clientTransfers map[string]clientTransfer
+	reverse         *reverseState
 
 	janitorStop      chan struct{}
 	janitorDone      chan struct{}
@@ -175,13 +189,15 @@ type uploadState struct {
 	mu          sync.Mutex
 	closed      bool
 	spool       *os.File
+	bw          *bufio.Writer // buffers the sequential spool writes (all writes hold state.mu — audit OPT-004)
 	filename    string
 	path        string
 	spoolPath   string
 	fingerprint string
 	total       int
 	chunkSize   int
-	encoding    string
+	encoding    string         // payload encoding without the codec suffix ("base32"/"base64")
+	codec       string         // transfer compression codec: "gzip" (default) or "zstd"
 	nextIndex   int            // sequential write cursor — flushed up to (but not including) this index
 	received    map[int][]byte // out-of-order chunks buffered until their predecessors arrive
 	expires     time.Time
@@ -273,6 +289,8 @@ func New(cfg Config) (*Server, error) {
 		downloadCacheIndex:     make(map[string]*list.Element),
 		downloadCacheBuilds:    make(map[string]*downloadCacheBuild),
 		clientArtifacts:        make(map[string]clientArtifact),
+		artifactLocks:          make(map[string]*sync.Mutex),
+		clientArtifactPaths:    make(map[string]string),
 		clientTransfers:        make(map[string]clientTransfer),
 		janitorStop:            make(chan struct{}),
 		janitorDone:            make(chan struct{}),
@@ -288,6 +306,10 @@ func New(cfg Config) (*Server, error) {
 		server.reverse = newReverseState(cfg.ProxyBufBytes, cfg.ProxyMaxConn, cfg.ProxyWatchdogWindow, logger)
 	}
 	for _, artifact := range cfg.ClientArtifacts {
+		alias := strings.ToLower(strings.TrimSpace(artifact.Alias))
+		if path := strings.TrimSpace(artifact.Path); alias != "" && path != "" {
+			server.clientArtifactPaths[alias] = path
+		}
 		if err := server.prepareClientArtifact(artifact); err != nil {
 			return nil, err
 		}
@@ -383,9 +405,32 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		},
 		Txt: answer,
 	})
+	// A batched TXT reply can legitimately exceed the client's advertised
+	// EDNS0 payload (large -batch values). Over UDP the datagram must be
+	// truncated with TC=1: a silently oversized datagram gets cut mid-record
+	// by the client's read buffer and surfaces as "truncated RDATA" with no
+	// way to engage the TC→TCP path (audit Finding 6). TCP replies keep the
+	// full size (framed, up to 64 KiB).
+	if addr := w.RemoteAddr(); addr != nil && addr.Network() == "udp" {
+		resp.Truncate(udpResponseLimit(r))
+	}
 	if err := w.WriteMsg(resp); err != nil {
 		s.logger.Printf("write DNS response: %v", err)
 	}
+}
+
+// udpResponseLimit returns the maximum UDP reply size for a request: the
+// client's advertised EDNS0 payload (classic 512-byte limit for clients
+// without EDNS0). The advertised value is authoritative — the client is
+// responsible for its read buffer matching it (the shipped file client
+// advertises 4096, the reverse-SOCKS5 agent 8192; capping below an
+// advertisement would TC-legitimately-sized axchg replies, audit Finding 6).
+func udpResponseLimit(r *dns.Msg) int {
+	size := 512
+	if edns := r.IsEdns0(); edns != nil && int(edns.UDPSize()) > size {
+		size = int(edns.UDPSize())
+	}
+	return size
 }
 
 // handleTXT is the entry point used by direct-invocation tests. It
@@ -489,8 +534,51 @@ func (s *Server) testConnection(args []string) []string {
 		s.logger.Printf("client supports mixed-case DNS labels; using base64 upload encoding")
 		return []string{"base64"}
 	}
+	if args[0] == "EnCoDiNgZstd" {
+		// Transfer-codec negotiation: the client falls back to gzip unless
+		// this exact token comes back.  Old servers answer base32 here and
+		// the client keeps the classic gzip pipeline.
+		s.logger.Printf("client negotiated zstd transfer compression")
+		return []string{"zstd-ok"}
+	}
 	s.logger.Printf("DNS path lowercases labels; using base32 upload encoding")
 	return []string{"base32"}
+}
+
+// catalogCacheTTL bounds the catalog listing staleness (audit OPT-009).
+// Validation is deliberately time-based, not mtime-based: on filesystems
+// with coarse (1 s) mtimes an mtime key cannot detect same-second
+// mutations, while the TTL guarantees a hard staleness bound everywhere.
+const catalogCacheTTL = time.Second
+
+// catalogPagesCached returns the paged data-dir listing. Concurrent
+// catalog queries share one ReadDir per TTL window via catalogMu.
+func (s *Server) catalogPagesCached() ([]string, error) {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	now := time.Now()
+	if s.catalogValid && now.Sub(s.catalogAt) < catalogCacheTTL {
+		return s.catalogPages, nil
+	}
+	entries, err := os.ReadDir(s.dataDir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		// Internal cache/spool files are implementation details, never
+		// downloadable artifacts.  Restrict the catalog to regular visible
+		// files so an in-progress upload cannot appear as a valid download.
+		if strings.HasPrefix(entry.Name(), ".") || !entry.Type().IsRegular() {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	pages := codec.ChunkString(strings.Join(names, ","), codec.TXTChunkSize)
+	s.catalogPages = pages
+	s.catalogAt = now
+	s.catalogValid = true
+	return pages, nil
 }
 
 func (s *Server) catalog(args []string, now time.Time) []string {
@@ -504,24 +592,17 @@ func (s *Server) catalog(args []string, now time.Time) []string {
 	if !s.allowList {
 		return []string{"Listing disabled."}
 	}
-	entries, err := os.ReadDir(s.dataDir)
+	pages, err := s.catalogPagesCached()
 	if err != nil {
 		s.logger.Printf("read data dir: %v", err)
 		return []string{"Directory listing error."}
 	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		// Internal cache/spool files are implementation details, never
-		// downloadable artifacts.  Restrict the catalog to regular visible
-		// files so an in-progress upload cannot appear as a valid download.
-		if strings.HasPrefix(entry.Name(), ".") || !entry.Type().IsRegular() {
-			continue
-		}
-		names = append(names, entry.Name())
-	}
-	pages := codec.ChunkString(strings.Join(names, ","), codec.TXTChunkSize)
 	if len(pages) == 0 {
-		return []string{""}
+		// An empty data dir must still answer with a well-formed
+		// catalog page: an empty TXT character-string parses as "no
+		// TXT response" on the client (found by tests/e2e). The
+		// existing client regex treats this as a zero-file listing.
+		return []string{"Catalog contains 0 pages."}
 	}
 	if len(payload) == 0 {
 		if len(pages) > 1 {
@@ -745,6 +826,17 @@ func (s *Server) uploadInit(args []string, now time.Time) []string {
 		return []string{"Incorrect chunk length format."}
 	}
 	encoding := strings.ToLower(payload[3])
+	// Optional transfer codec suffix ("base64+zstd"): negotiated via the
+	// EnCoDiNgZstd probe.  Old clients send the plain encoding and keep
+	// the gzip pipeline.  The fingerprint keeps the full wire form so a
+	// replayed uinit cannot flip the codec mid-transfer; state.encoding
+	// carries the plain payload encoding for the spool decoders.
+	wireEncoding := encoding
+	uploadCodec := "gzip"
+	if base, ok := strings.CutSuffix(encoding, "+zstd"); ok {
+		uploadCodec = "zstd"
+		encoding = base
+	}
 	if encoding != "base32" && encoding != "base64" {
 		return []string{"Incorrect upload encoding."}
 	}
@@ -760,7 +852,7 @@ func (s *Server) uploadInit(args []string, now time.Time) []string {
 	if err != nil {
 		return []string{"Invalid filename."}
 	}
-	fingerprint := fmt.Sprintf("%s|%d|%d|%s", filename, total, chunkSize, encoding)
+	fingerprint := fmt.Sprintf("%s|%d|%d|%s", filename, total, chunkSize, wireEncoding)
 
 	s.mu.Lock()
 	if completion, exists := s.uploadCompletions[sid]; exists {
@@ -805,9 +897,10 @@ func (s *Server) uploadInit(args []string, now time.Time) []string {
 	}
 
 	state := &uploadState{
-		spool: spool, filename: filename, path: path, spoolPath: spool.Name(),
+		spool: spool, bw: bufio.NewWriterSize(spool, 64*1024),
+		filename: filename, path: path, spoolPath: spool.Name(),
 		fingerprint: fingerprint, total: total, chunkSize: chunkSize, encoding: encoding,
-		nextIndex: 0, received: make(map[int][]byte), expires: now.Add(transferTTL),
+		codec: uploadCodec, nextIndex: 0, received: make(map[int][]byte), expires: now.Add(transferTTL),
 	}
 	s.mu.Lock()
 	if completion, exists := s.uploadCompletions[sid]; exists {
@@ -893,7 +986,7 @@ func (s *Server) uploadChunk(args []string, now time.Time) []string {
 	// Accept the chunk: write directly if it's the next sequential one,
 	// otherwise buffer it for later flush.
 	if index == state.nextIndex {
-		if err := writeAll(state.spool, []byte(wireChunk)); err != nil {
+		if _, err := state.bw.Write([]byte(wireChunk)); err != nil {
 			state.closed = true
 			spool, spoolPath := state.spool, state.spoolPath
 			state.mu.Unlock()
@@ -911,7 +1004,7 @@ func (s *Server) uploadChunk(args []string, now time.Time) []string {
 			if !ok {
 				break
 			}
-			if err := writeAll(state.spool, buf); err != nil {
+			if _, err := state.bw.Write(buf); err != nil {
 				state.closed = true
 				spool, spoolPath := state.spool, state.spoolPath
 				state.mu.Unlock()
@@ -981,8 +1074,16 @@ func (s *Server) finishUpload(sid string, state *uploadState) string {
 		_ = os.Remove(state.spoolPath)
 	}()
 
-	if state.spool == nil {
+	if state.spool == nil || state.bw == nil {
 		return "Upload decode error."
+	}
+	// Flush the buffered spool writes before closing: every upload chunk
+	// went through this bufio.Writer (OPT-004) and the decode step below
+	// re-reads the file from disk by path. On flush failure the deferred
+	// cleanup still closes the raw spool and removes it.
+	if err := state.bw.Flush(); err != nil {
+		s.logger.Printf("flush upload spool %q: %v", state.filename, err)
+		return "Cannot write file."
 	}
 	if err := state.spool.Close(); err != nil {
 		failed = false
@@ -1023,7 +1124,12 @@ func (s *Server) finishUpload(sid string, state *uploadState) string {
 			_ = os.Remove(outputPath)
 		}
 	}()
-	written, err := codec.DecompressFileLimit(compressedPath, outputPath, s.maxUploadBytes)
+	var written int64
+	if state.codec == "zstd" {
+		written, err = codec.DecompressFileLimitZstd(compressedPath, outputPath, s.maxUploadBytes)
+	} else {
+		written, err = codec.DecompressFileLimit(compressedPath, outputPath, s.maxUploadBytes)
+	}
 	if err != nil {
 		s.logger.Printf("decompress upload %q: %v", state.filename, err)
 		failed = true
@@ -1034,6 +1140,12 @@ func (s *Server) finishUpload(sid string, state *uploadState) string {
 		failed = true
 		return "Cannot write file."
 	}
+	// The server itself just mutated the data dir: drop the catalog cache
+	// so an upload → list flow sees the new file immediately, without
+	// waiting out the TTL (audit OPT-009 — server-side invalidation).
+	s.catalogMu.Lock()
+	s.catalogValid = false
+	s.catalogMu.Unlock()
 	failed = false
 	s.logger.Printf("stored upload %q from %s (%d bytes)", state.filename, sid, written)
 	return "-1"
@@ -1089,26 +1201,44 @@ func writeAll(w io.Writer, data []byte) error {
 	return nil
 }
 
+// prepareClientArtifact publishes only complete metadata. All filesystem
+// operations happen outside the transfer mutex and the metadata mutex.
 func (s *Server) prepareClientArtifact(cfg ClientArtifactConfig) error {
+	artifact, err := s.loadClientArtifact(cfg)
+	if err != nil {
+		return err
+	}
+	alias := strings.ToLower(strings.TrimSpace(cfg.Alias))
+	s.artifactMu.Lock()
+	if artifact.path == "" {
+		delete(s.clientArtifacts, alias)
+	} else {
+		s.clientArtifacts[alias] = artifact
+	}
+	s.artifactMu.Unlock()
+	return nil
+}
+
+func (s *Server) loadClientArtifact(cfg ClientArtifactConfig) (clientArtifact, error) {
 	alias := strings.ToLower(strings.TrimSpace(cfg.Alias))
 	if alias == "" {
-		return errors.New("client artifact alias is required")
+		return clientArtifact{}, errors.New("client artifact alias is required")
 	}
 	if strings.Contains(alias, ".") {
-		return fmt.Errorf("invalid client artifact alias %q", alias)
+		return clientArtifact{}, fmt.Errorf("invalid client artifact alias %q", alias)
 	}
 	path := strings.TrimSpace(cfg.Path)
 	if path == "" {
-		return nil
+		return clientArtifact{}, nil
 	}
 
 	f, err := os.Open(path)
 	if err != nil {
 		if cfg.Required {
-			return fmt.Errorf("open client artifact %q: %w", path, err)
+			return clientArtifact{}, fmt.Errorf("open client artifact %q: %w", path, err)
 		}
 		s.logger.Printf("client artifact %s is not configured: %v", alias, err)
-		return nil
+		return clientArtifact{}, nil
 	}
 	defer f.Close()
 	info, err := f.Stat()
@@ -1117,29 +1247,32 @@ func (s *Server) prepareClientArtifact(cfg ClientArtifactConfig) error {
 			err = errors.New("artifact is not a regular file")
 		}
 		if cfg.Required {
-			return fmt.Errorf("stat client artifact %q: %w", path, err)
+			return clientArtifact{}, fmt.Errorf("stat client artifact %q: %w", path, err)
 		}
 		s.logger.Printf("client artifact %s is not configured: %v", alias, err)
-		return nil
+		return clientArtifact{}, nil
 	}
 	if info.Size() > s.maxClientArtifactBytes {
 		err = fmt.Errorf("client artifact is %d bytes, limit is %d", info.Size(), s.maxClientArtifactBytes)
 		if cfg.Required {
-			return fmt.Errorf("prepare client artifact %q: %w", path, err)
+			return clientArtifact{}, fmt.Errorf("prepare client artifact %q: %w", path, err)
 		}
 		s.logger.Printf("client artifact %s is not configured: %v", alias, err)
-		return nil
+		return clientArtifact{}, nil
+	}
+	if s.artifactReadHook != nil {
+		s.artifactReadHook(alias)
 	}
 	hasher := sha256.New()
 	if _, err := io.Copy(hasher, f); err != nil {
 		if cfg.Required {
-			return fmt.Errorf("hash client artifact %q: %w", path, err)
+			return clientArtifact{}, fmt.Errorf("hash client artifact %q: %w", path, err)
 		}
 		s.logger.Printf("client artifact %s is not configured: %v", alias, err)
-		return nil
+		return clientArtifact{}, nil
 	}
 	encodedSize := ((info.Size() + 2) / 3) * 4
-	s.clientArtifacts[alias] = clientArtifact{
+	artifact := clientArtifact{
 		name:        filepath.Base(path),
 		path:        path,
 		identity:    info,
@@ -1149,8 +1282,13 @@ func (s *Server) prepareClientArtifact(cfg ClientArtifactConfig) error {
 		encodedSize: encodedSize,
 		chunkCount:  int((encodedSize + clientChunkSize - 1) / clientChunkSize),
 	}
+	current, statErr := os.Stat(path)
+	final, finalErr := f.Stat()
+	if statErr != nil || finalErr != nil || !artifact.unchanged(current) || !artifact.unchanged(final) {
+		return clientArtifact{}, errors.New("client artifact changed during refresh")
+	}
 	s.logger.Printf("client artifact %s configured from %s", alias, path)
-	return nil
+	return artifact, nil
 }
 
 func (a clientArtifact) unchanged(info os.FileInfo) bool {
@@ -1209,8 +1347,44 @@ func (a clientArtifact) readEncodedRange(start int64, length int) (string, error
 	return encoded[offset : offset+want], nil
 }
 
-func (s *Server) clientManifest(alias, client string) []string {
+// Refreshes are serialized per alias; other artifacts and file transfers
+// continue while a replacement binary is being read and hashed.
+func (s *Server) lookupClientArtifact(alias string) (clientArtifact, bool) {
+	s.artifactMu.Lock()
+	path := s.clientArtifactPaths[alias]
+	if _, known := s.clientArtifacts[alias]; !known && path == "" {
+		s.artifactMu.Unlock()
+		return clientArtifact{}, false
+	}
+	lock := s.artifactLocks[alias]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		s.artifactLocks[alias] = lock
+	}
+	s.artifactMu.Unlock()
+	lock.Lock()
+	defer lock.Unlock()
+	s.artifactMu.Lock()
 	artifact, ok := s.clientArtifacts[alias]
+	s.artifactMu.Unlock()
+	if ok && artifact.available() {
+		return artifact, true
+	}
+	if path == "" {
+		return clientArtifact{}, false
+	}
+	if err := s.prepareClientArtifact(ClientArtifactConfig{Alias: alias, Path: path}); err != nil {
+		s.logger.Printf("client artifact %s refresh: %v", alias, err)
+		return clientArtifact{}, false
+	}
+	s.artifactMu.Lock()
+	artifact, ok = s.clientArtifacts[alias]
+	s.artifactMu.Unlock()
+	return artifact, ok
+}
+
+func (s *Server) clientManifest(alias, client string) []string {
+	artifact, ok := s.lookupClientArtifact(alias)
 	if !ok || artifact.chunkCount == 0 || !artifact.available() {
 		s.logger.Printf("client %s requested unavailable artifact %s", client, alias)
 		return []string{"Client artifact is not configured."}
@@ -1220,7 +1394,7 @@ func (s *Server) clientManifest(alias, client string) []string {
 }
 
 func (s *Server) clientChunk(alias string, args []string, client string) []string {
-	artifact, ok := s.clientArtifacts[alias]
+	artifact, ok := s.lookupClientArtifact(alias)
 	if !ok || artifact.chunkCount == 0 {
 		s.logger.Printf("client %s requested unavailable artifact chunk %s", client, alias)
 		return []string{"Client artifact is not configured."}
@@ -1256,7 +1430,7 @@ func (s *Server) clientChunk(alias string, args []string, client string) []strin
 // immediately, instead of surfacing as a final-file SHA mismatch only
 // after thousands of batches have already been downloaded.
 func (s *Server) clientBatch(alias string, args []string, client string) []string {
-	artifact, ok := s.clientArtifacts[alias]
+	artifact, ok := s.lookupClientArtifact(alias)
 	if !ok || artifact.chunkCount == 0 {
 		s.logger.Printf("client %s requested unavailable artifact batch %s", client, alias)
 		return []string{"Client artifact is not configured."}
@@ -1516,7 +1690,7 @@ func (s *Server) cleanupExpired() {
 		s.logger.Printf("expired upload %q (%s)", u.filename, u.sid)
 	}
 
-	s.proxyCleanupExpiredLocked(now)
+	s.proxyCleanupExpired(now)
 }
 
 func (s *Server) safePathFromFilenameLabels(labels []string) (string, string, error) {

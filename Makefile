@@ -91,7 +91,6 @@ $(BUILD_DIR)/gdns2tcp-client-windows-arm64.exe: .FORCE | .clients-dir
 $(BUILD_DIR)/gdns2tcp-client.ps1: scripts/gdns2tcp-client.ps1 .FORCE | .clients-dir
 	cp $< $@
 	chmod +x $@
-	chmod +x $@
 
 $(BUILD_DIR)/gdns2tcp-client-proxy-linux-amd64: .FORCE | .clients-dir
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $@ $(PROXY_PKG)
@@ -121,11 +120,11 @@ test:
 	go test -race ./...
 
 cover:
-	go test -coverprofile=cover.out -covermode=atomic ./...
+	go test -coverprofile=cover.out -covermode=atomic -coverpkg=./... ./...
 	go tool cover -func=cover.out
 
 cover-check:
-	go test -coverprofile=cover.out -covermode=atomic ./...
+	go test -coverprofile=cover.out -covermode=atomic -coverpkg=./... ./...
 	@pct=$$(go tool cover -func=cover.out | awk '/^total:/{gsub(/%/,"",$$3); printf "%.1f", $$3}'); \
 	echo "Total test coverage: $${pct}%"; \
 	awk -v p="$${pct}" 'BEGIN { if (p+0 < 85.0) { print "FAIL: coverage " p "% is below 85.0% threshold"; exit 1 } }'

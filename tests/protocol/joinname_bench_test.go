@@ -1,4 +1,8 @@
-package protocol
+package protocol_test
+
+import (
+	"gdns2tcp/internal/protocol"
+)
 
 import "testing"
 
@@ -15,8 +19,8 @@ func TestJoinNameFastMatchesJoinName(t *testing.T) {
 		{"a.b.c", "d", nil},
 	}
 	for _, tc := range cases {
-		want := JoinName(tc.domain, tc.command, tc.args)
-		got := JoinNameFast(AuthDomain(tc.domain), toLower(tc.command), tc.args)
+		want := protocol.JoinName(tc.domain, tc.command, tc.args)
+		got := protocol.JoinNameFast(protocol.AuthDomain(tc.domain), toLower(tc.command), tc.args)
 		if got != want {
 			t.Fatalf("mismatch: got %q want %q (domain=%q cmd=%q args=%v)", got, want, tc.domain, tc.command, tc.args)
 		}
@@ -42,16 +46,16 @@ func BenchmarkJoinName(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		_ = JoinName("files.example.com", "axchg", args)
+		_ = protocol.JoinName("files.example.com", "axchg", args)
 	}
 }
 
 func BenchmarkJoinNameFast(b *testing.B) {
 	args := []string{"deadbeefdeadbeef", "1", "chunkAAA", "chunkBBB"}
-	authDomain := AuthDomain("files.example.com")
+	authDomain := protocol.AuthDomain("files.example.com")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		_ = JoinNameFast(authDomain, "axchg", args)
+		_ = protocol.JoinNameFast(authDomain, "axchg", args)
 	}
 }

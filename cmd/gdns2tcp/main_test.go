@@ -104,18 +104,24 @@ func TestDNSTCPServerDoesNotCloseAfterDefaultQueryLimit(t *testing.T) {
 	}
 }
 
-// TestRunMissingRequiredClientArtifact verifies that dnsserver.New returns an
-// error when the required win (PowerShell) client artifact is absent.
-// All validation passes, but the clients-dir points to an empty temp dir.
-func TestRunMissingRequiredClientArtifact(t *testing.T) {
+// TestRunMissingClientArtifactStarts verifies soft-start behavior: a missing
+// client artifact must no longer abort startup. The artifact is logged as
+// "is not configured" and (since hot reload) is picked up automatically once
+// the file appears in -clients-dir. run() therefore proceeds past artifact
+// validation and fails on an invalid DNS listen address. Do not rely on
+// privileged ports: Linux CI containers and some Windows hosts can bind 53.
+func TestRunMissingClientArtifactStarts(t *testing.T) {
 	clientsDir := t.TempDir() // no gdns2tcp-client.ps1 inside
 	resetFlagCommandLine(t,
-		"-domain=files.test", "-listen=127.0.0.1", "-p=test-secret",
+		"-domain=files.test", "-listen=256.256.256.256", "-p=test-secret",
 		"-clients-dir="+clientsDir,
 	)
 	err := run()
-	if err == nil || !strings.Contains(err.Error(), "client artifact") {
-		t.Fatalf("error=%v, want error about missing client artifact", err)
+	if err == nil {
+		t.Fatal("expected run() to fail on the DNS listener")
+	}
+	if !strings.Contains(err.Error(), "dns server stopped") || strings.Contains(err.Error(), "client artifact") {
+		t.Fatalf("error=%v — a missing artifact must not abort startup (soft start + hot reload)", err)
 	}
 }
 

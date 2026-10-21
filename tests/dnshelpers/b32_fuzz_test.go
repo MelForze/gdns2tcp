@@ -1,4 +1,8 @@
-package dnshelpers
+package dnshelpers_test
+
+import (
+	"gdns2tcp/internal/dnshelpers"
+)
 
 import "testing"
 
@@ -18,9 +22,9 @@ func FuzzB32DecodeAny(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string) {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Fatalf("B32DecodeAny panicked on %q: %v", s, r)
+				t.Fatalf("dnshelpers.B32DecodeAny panicked on %q: %v", s, r)
 			}
 		}()
-		_, _ = B32DecodeAny(s)
+		_, _ = dnshelpers.B32DecodeAny(s)
 	})
 }

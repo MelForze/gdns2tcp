@@ -1,4 +1,8 @@
-package protocol
+package protocol_test
+
+import (
+	"gdns2tcp/internal/protocol"
+)
 
 import (
 	"strings"
@@ -91,13 +95,13 @@ func TestParseDomainCSVEmptyInput(t *testing.T) {
 // AuthDomain the client actually signs under.
 func TestParseDomainCSVAuthDomainConsistency(t *testing.T) {
 	canonical, _, auth, _ := mustParseDomainCSV(t, "Foo.Example.COM,bar.example.com")
-	if auth[0] != AuthDomain(canonical) {
-		t.Errorf("auth[0]=%q AuthDomain(canonical)=%q — mismatch would break server HMAC verify",
-			auth[0], AuthDomain(canonical))
+	if auth[0] != protocol.AuthDomain(canonical) {
+		t.Errorf("auth[0]=%q protocol.AuthDomain(canonical)=%q — mismatch would break server HMAC verify",
+			auth[0], protocol.AuthDomain(canonical))
 	}
 	for i, d := range []string{"Foo.Example.COM", "bar.example.com"} {
-		if auth[i] != AuthDomain(d) {
-			t.Errorf("auth[%d]=%q AuthDomain(%q)=%q", i, auth[i], d, AuthDomain(d))
+		if auth[i] != protocol.AuthDomain(d) {
+			t.Errorf("auth[%d]=%q protocol.AuthDomain(%q)=%q", i, auth[i], d, protocol.AuthDomain(d))
 		}
 	}
 	// AuthDomain must lowercase — otherwise JoinNameFast produces
@@ -115,29 +119,29 @@ func TestParseDomainCSVRejectsWireOverflow(t *testing.T) {
 	if len(valid) != 253 {
 		t.Fatalf("test domain length=%d", len(valid))
 	}
-	if _, _, _, _, err := ParseDomainCSV(valid); err != nil {
+	if _, _, _, _, err := protocol.ParseDomainCSV(valid); err != nil {
 		t.Fatalf("maximum valid domain rejected: %v", err)
 	}
 	invalid := valid + "e"
-	if _, _, _, _, err := ParseDomainCSV(invalid); err == nil {
+	if _, _, _, _, err := protocol.ParseDomainCSV(invalid); err == nil {
 		t.Fatal("254-byte domain was accepted")
 	}
-	if _, _, _, _, err := ParseDomainCSV("ok.example," + invalid); err == nil {
+	if _, _, _, _, err := protocol.ParseDomainCSV("ok.example," + invalid); err == nil {
 		t.Fatal("invalid secondary shard was accepted")
 	}
-	if err := ValidateDomain(" "); err == nil {
+	if err := protocol.ValidateDomain(" "); err == nil {
 		t.Fatal("empty domain was accepted")
 	}
-	if err := ValidateDomain("bad..example"); err == nil {
+	if err := protocol.ValidateDomain("bad..example"); err == nil {
 		t.Fatal("empty DNS label was accepted")
 	}
 }
 
 func mustParseDomainCSV(t *testing.T, raw string) (string, []string, []string, string) {
 	t.Helper()
-	canonical, shards, auth, longest, err := ParseDomainCSV(raw)
+	canonical, shards, auth, longest, err := protocol.ParseDomainCSV(raw)
 	if err != nil {
-		t.Fatalf("ParseDomainCSV(%q): %v", raw, err)
+		t.Fatalf("protocol.ParseDomainCSV(%q): %v", raw, err)
 	}
 	return canonical, shards, auth, longest
 }

@@ -1,4 +1,8 @@
-package proxy
+package proxy_test
+
+import (
+	"gdns2tcp/internal/proxy"
+)
 
 import "testing"
 
@@ -6,20 +10,20 @@ import "testing"
 // forgets to append into dst (e.g. re-passing dst instead of dst[:0])
 // and returns a wrongly-sized ciphertext.
 func TestSealChunkToRespectsDstCap(t *testing.T) {
-	aead, err := SessionAEAD("secret", "0123456789abcdef")
+	aead, err := proxy.SessionAEAD("secret", "0123456789abcdef")
 	if err != nil {
 		t.Fatal(err)
 	}
 	plaintext := []byte("hello, world")
 	// dst with sufficient cap — should be reused, no allocation.
 	dst := make([]byte, 0, len(plaintext)+aead.Overhead())
-	ct := SealChunkTo(dst, aead, DirClientToServer, 1, plaintext)
+	ct := proxy.SealChunkTo(dst, aead, proxy.DirClientToServer, 1, plaintext)
 	if len(ct) != len(plaintext)+aead.Overhead() {
-		t.Fatalf("SealChunkTo returned wrong size: got %d want %d", len(ct), len(plaintext)+aead.Overhead())
+		t.Fatalf("proxy.SealChunkTo returned wrong size: got %d want %d", len(ct), len(plaintext)+aead.Overhead())
 	}
 	// Roundtrip via OpenChunkTo.
 	ptDst := make([]byte, 0, len(plaintext))
-	pt, err := OpenChunkTo(ptDst, aead, DirClientToServer, 1, ct)
+	pt, err := proxy.OpenChunkTo(ptDst, aead, proxy.DirClientToServer, 1, ct)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,12 +35,12 @@ func TestSealChunkToRespectsDstCap(t *testing.T) {
 // TestSealChunkToNilDstStillWorks catches a regression where the fallback
 // path forgets that nil dst is legal (aead.Seal will allocate).
 func TestSealChunkToNilDstStillWorks(t *testing.T) {
-	aead, _ := SessionAEAD("secret", "0123456789abcdef")
-	ct := SealChunkTo(nil, aead, DirClientToServer, 1, []byte("x"))
+	aead, _ := proxy.SessionAEAD("secret", "0123456789abcdef")
+	ct := proxy.SealChunkTo(nil, aead, proxy.DirClientToServer, 1, []byte("x"))
 	if len(ct) == 0 {
-		t.Fatal("SealChunkTo(nil, …) returned empty")
+		t.Fatal("proxy.SealChunkTo(nil, …) returned empty")
 	}
-	pt, err := OpenChunkTo(nil, aead, DirClientToServer, 1, ct)
+	pt, err := proxy.OpenChunkTo(nil, aead, proxy.DirClientToServer, 1, ct)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,22 +53,22 @@ func TestSealChunkToNilDstStillWorks(t *testing.T) {
 // re-allocating every call (or forgets to reuse dst) will show up as
 // higher allocs/op in BenchmarkSealChunkTo.
 func BenchmarkSealChunk(b *testing.B) {
-	aead, _ := SessionAEAD("secret", "0123456789abcdef")
+	aead, _ := proxy.SessionAEAD("secret", "0123456789abcdef")
 	plaintext := make([]byte, 100)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
-		_ = SealChunk(aead, DirClientToServer, uint64(i), plaintext)
+		_ = proxy.SealChunk(aead, proxy.DirClientToServer, uint64(i), plaintext)
 	}
 }
 
 func BenchmarkSealChunkTo(b *testing.B) {
-	aead, _ := SessionAEAD("secret", "0123456789abcdef")
+	aead, _ := proxy.SessionAEAD("secret", "0123456789abcdef")
 	plaintext := make([]byte, 100)
 	dst := make([]byte, 0, len(plaintext)+aead.Overhead())
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
-		_ = SealChunkTo(dst, aead, DirClientToServer, uint64(i), plaintext)
+		_ = proxy.SealChunkTo(dst, aead, proxy.DirClientToServer, uint64(i), plaintext)
 	}
 }

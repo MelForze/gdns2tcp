@@ -181,22 +181,152 @@ func skipDNSName(buf []byte, pos int) (int, error) {
 	return 0, errors.New("unterminated DNS name")
 }
 
-func exchangeUDP(addr string, q []byte, timeout time.Duration) ([]byte, error) {
-	conn, err := net.DialTimeout("udp", addr, timeout)
+// udpResponseBufs recycles the maximum-size UDP read buffers. exchangeUDP
+// used to allocate a fresh 65 535-byte buffer per query — across the
+// bench_e2e matrix (~1.2 M queries) that was 77.24 GB of allocation
+// traffic, 64.1 % of all client allocations (optimization audit OPT-001).
+// The buffer is pure scratch: the only consumer (queryOnce) parses the
+// response into a fresh string and then releases the view, so recycling
+// is safe as long as callers release exactly once and never retain the
+// returned slice.
+// The pool stores *[]byte (staticcheck SA6002): a direct []byte value
+// allocates a header copy on every Get/Put, defeating the pool on the
+// hot download path.
+var udpResponseBufs = sync.Pool{
+	New: func() any { b := make([]byte, 65535); return &b },
+}
+
+// udpPool manages persistent connected UDP sockets for the resolver's DNS
+// exchanges. The file client previously dialed a fresh socket per query —
+// ~1.2 M socket lifecycles across the bench matrix, syscalls at 44.6 % of
+// client CPU, and ephemeral-port exhaustion observed under a pathological
+// resolver (optimization audit OPT-003). Sockets are checked out
+// exclusively per query: a successful exchange returns the socket to the
+// idle list; a timeout or I/O error DISCARDS it, because the timed-out
+// query's answer may still arrive late and must never be delivered to the
+// next query. A stale duplicate that does slip through is additionally
+// rejected by the DNS transaction-ID check in parseTXTResponse.
+type udpPool struct {
+	addr   string
+	mu     sync.Mutex
+	idle   []*net.UDPConn
+	closed bool
+}
+
+func newUDPPool(addr string) *udpPool {
+	return &udpPool{addr: addr}
+}
+
+// acquire checks out an idle socket or dials a fresh connected one.
+func (p *udpPool) acquire(timeout time.Duration) (*net.UDPConn, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, errResolverClosed
+	}
+	if n := len(p.idle); n > 0 {
+		conn := p.idle[n-1]
+		p.idle = p.idle[:n-1]
+		p.mu.Unlock()
+		return conn, nil
+	}
+	p.mu.Unlock()
+	conn, err := net.DialTimeout("udp", p.addr, timeout)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	uc, ok := conn.(*net.UDPConn)
+	if !ok {
+		_ = conn.Close()
+		return nil, errors.New("udp pool: unexpected conn type")
+	}
+	return uc, nil
+}
+
+// release returns a healthy socket to the idle list, closing it instead if
+// the pool was closed while the socket was checked out.
+func (p *udpPool) release(conn *net.UDPConn) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	p.idle = append(p.idle, conn)
+	p.mu.Unlock()
+}
+
+// discard closes a socket whose state is no longer trustworthy (timeout or
+// I/O error) so it can never serve another query.
+func (p *udpPool) discard(conn *net.UDPConn) {
+	_ = conn.Close()
+}
+
+func (p *udpPool) close() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	idle := p.idle
+	p.idle = nil
+	p.mu.Unlock()
+	for _, conn := range idle {
+		_ = conn.Close()
+	}
+}
+
+// exchange performs one DNS query/response round trip on a pooled socket.
+// The returned slice views a pooled scratch buffer: the caller MUST call
+// release exactly once after finishing with resp (the parse step copies the
+// payload into a string) and MUST NOT retain resp afterwards. On error,
+// release is nil and nothing needs freeing.
+func (p *udpPool) exchange(q []byte, timeout time.Duration) (resp []byte, release func(), err error) {
+	conn, err := p.acquire(timeout)
+	if err != nil {
+		return nil, nil, err
+	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	if _, err := conn.Write(q); err != nil {
-		return nil, err
+		p.discard(conn)
+		return nil, nil, err
 	}
-	buf := make([]byte, ednsUDPBufferSize)
+	// Read into the full UDP datagram size. The EDNS0 advertisement above is
+	// what compliant servers truncate to, but a server (or middlebox) that
+	// ignores it sends larger datagrams without a TC bit; a 4096-byte read
+	// buffer silently cut those mid-record ("truncated RDATA" with no TC —
+	// audit Finding 6). 65535 is the maximum UDP payload; conn.Read returns
+	// the actual datagram length.
+	bp := udpResponseBufs.Get().(*[]byte)
+	buf := *bp
 	n, err := conn.Read(buf)
 	if err != nil {
-		return nil, err
+		udpResponseBufs.Put(bp)
+		p.discard(conn)
+		return nil, nil, err
 	}
-	return buf[:n], nil
+	return buf[:n], func() {
+		udpResponseBufs.Put(bp)
+		_ = conn.SetDeadline(time.Time{})
+		p.release(conn)
+	}, nil
+}
+
+// exchangeUDP routes a single query through the persistent UDP socket pool
+// (mirroring exchangeTCP's lazy-pool pattern).
+func (r *txtResolver) exchangeUDP(addr string, q []byte, timeout time.Duration) ([]byte, func(), error) {
+	r.poolMu.Lock()
+	if r.closed {
+		r.poolMu.Unlock()
+		return nil, nil, errResolverClosed
+	}
+	if r.udpPool == nil {
+		r.udpPool = newUDPPool(addr)
+	}
+	pool := r.udpPool
+	r.poolMu.Unlock()
+	return pool.exchange(q, timeout)
 }
 
 // tcpPoolConns is the number of persistent TCP DNS connections. With
@@ -267,7 +397,6 @@ func dialTCPConn(addr string, timeout time.Duration) (net.Conn, error) {
 // ensureLocked makes sure entry has a live TCP conn, redialing after a
 // previous read/write error. Caller must hold e.mu. The pending map is
 // drained before dial so the new conn starts with a clean slate.
-//
 func (e *tcpConnEntry) ensureLocked(timeout time.Duration) error {
 	e.parent.mu.Lock()
 	if e.parent.closed {
@@ -360,14 +489,37 @@ func (e *tcpConnEntry) readLoop(conn net.Conn) {
 	}
 }
 
+var errTCPConnectionClosed = errors.New("tcp pool conn closed during exchange")
+
 func (e *tcpConnEntry) exchange(q []byte, timeout time.Duration) ([]byte, error) {
+	return e.exchangeUntil(q, time.Now().Add(timeout))
+}
+
+func (e *tcpConnEntry) exchangeUntil(q []byte, deadline time.Time) ([]byte, error) {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		var resp []byte
+		resp, err = e.exchangeOnce(q, deadline)
+		if !errors.Is(err, errTCPConnectionClosed) {
+			return resp, err
+		}
+	}
+	return nil, err
+}
+
+func (e *tcpConnEntry) exchangeOnce(q []byte, deadline time.Time) ([]byte, error) {
 	if len(q) < 2 {
 		return nil, errors.New("query too short")
 	}
 	ch := make(chan []byte, 1)
 
 	e.mu.Lock()
-	if err := e.ensureLocked(timeout); err != nil {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		e.mu.Unlock()
+		return nil, errors.New("tcp exchange timeout")
+	}
+	if err := e.ensureLocked(remaining); err != nil {
 		e.mu.Unlock()
 		return nil, err
 	}
@@ -386,7 +538,7 @@ func (e *tcpConnEntry) exchange(q []byte, timeout time.Duration) ([]byte, error)
 	// io.ReadFull.
 	var prefix [2]byte
 	binary.BigEndian.PutUint16(prefix[:], uint16(len(q)))
-	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	_ = conn.SetWriteDeadline(deadline)
 	werr := writeAll(conn, prefix[:])
 	if werr == nil {
 		werr = writeAll(conn, q)
@@ -409,12 +561,14 @@ func (e *tcpConnEntry) exchange(q []byte, timeout time.Duration) ([]byte, error)
 	}
 	e.mu.Unlock()
 
-	timer := time.NewTimer(timeout)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
 	case resp, ok := <-ch:
 		if !ok {
-			return nil, errors.New("tcp pool conn closed during exchange")
+			// readLoop/close already released this generation's pending map.
+			// Another waiter may have reconnected; never tear its connection down.
+			return nil, errTCPConnectionClosed
 		}
 		return resp, nil
 	case <-timer.C:
@@ -464,10 +618,14 @@ func (p *tcpPool) exchange(q []byte, timeout time.Duration) ([]byte, error) {
 	if closed {
 		return nil, errResolverClosed
 	}
+	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for attempt := 0; attempt < tcpPoolMaxRetries; attempt++ {
+		if time.Until(deadline) <= 0 {
+			return nil, errors.New("tcp exchange timeout")
+		}
 		idx := int((p.next.Add(1) - 1) % uint64(len(p.conns)))
-		resp, err := p.conns[idx].exchange(q, timeout)
+		resp, err := p.conns[idx].exchangeUntil(q, deadline)
 		if err == nil {
 			return resp, nil
 		}
