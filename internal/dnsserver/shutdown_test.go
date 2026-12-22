@@ -48,10 +48,13 @@ func TestShutdownClosesTransferFilesAndPreservesDownloadCache(t *testing.T) {
 
 	s.Shutdown()
 	s.Shutdown()
-	if _, err := entry.spoolFile.Stat(); !errors.Is(err, os.ErrClosed) {
+	// Stat can return Windows' native invalid-handle error after Close.
+	// An actual I/O operation consistently reports os.ErrClosed instead.
+	var probe [1]byte
+	if _, err := entry.spoolFile.ReadAt(probe[:], 0); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("download cache descriptor remains open after shutdown: %v", err)
 	}
-	if _, err := uploadFile.Stat(); !errors.Is(err, os.ErrClosed) {
+	if _, err := uploadFile.ReadAt(probe[:], 0); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("upload descriptor remains open after shutdown: %v", err)
 	}
 	if _, err := os.Stat(upload.spoolPath); !errors.Is(err, os.ErrNotExist) {
