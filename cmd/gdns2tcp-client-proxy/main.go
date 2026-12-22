@@ -2690,6 +2690,8 @@ func confirmAgentOpenUntil(cfg config, resolver *txtResolver, cid, pollID, statu
 	for {
 		if slot, err := agentOpenUntil(cfg, resolver, cid, pollID, status, deadline); err == nil {
 			return slot, nil
+		} else if isFatalAxchgError(err) {
+			return "", err
 		} else {
 			lastErr = err
 		}
@@ -2709,6 +2711,8 @@ func confirmAgentOpenUntil(cfg config, resolver *txtResolver, cid, pollID, statu
 				}
 				return "", fmt.Errorf("aopen closed before confirmation: %w", lastErr)
 			}
+		} else if isFatalAxchgError(err) {
+			return "", err
 		} else {
 			lastErr = err
 		}

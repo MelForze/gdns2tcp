@@ -163,6 +163,10 @@ func (r *txtResolver) queryStringsNamesUntil(names []string, deadline time.Time)
 		if err == nil {
 			return segs, nil
 		}
+		// A permanently closed pool cannot recover during retry backoff.
+		if isFatalAxchgError(err) {
+			return nil, err
+		}
 		lastErr = err
 		if attempt < retries {
 			delay := time.Duration(attempt) * retryBackoff

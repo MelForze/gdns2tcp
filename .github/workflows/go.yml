@@ -39,7 +39,8 @@ jobs:
       run: make cover-check
 
   macos:
-    runs-on: macos-latest
+    # ARM-hosted jobs repeatedly expired before acquiring a runner.
+    runs-on: macos-15-intel
     steps:
     - uses: actions/checkout@v4
 
