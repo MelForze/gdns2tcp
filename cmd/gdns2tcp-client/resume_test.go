@@ -41,6 +41,7 @@ func TestResumeCacheSingleSpoolRoundTrip(t *testing.T) {
 	}
 
 	resumed := newResumeCache(root, "example.com", "file.bin", true)
+	defer resumed.close()
 	completed, err = resumed.open(chunks, batch, testSourceSHA256, size)
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +214,7 @@ func TestResumeCacheShapeMismatchStartsFresh(t *testing.T) {
 	_ = c.close()
 
 	fresh := newResumeCache(root, "example.com", "file.bin", true)
+	defer fresh.close()
 	completed, err := fresh.open(5, 2, testSourceSHA256, 1200)
 	if err != nil {
 		t.Fatal(err)
@@ -234,6 +236,7 @@ func TestResumeCacheDisabledAndClear(t *testing.T) {
 
 	root := t.TempDir()
 	c := newResumeCache(root, "example.com", "file.bin", true)
+	defer c.close()
 	if _, err := c.open(1, 1, testSourceSHA256, 10); err != nil {
 		t.Fatal(err)
 	}

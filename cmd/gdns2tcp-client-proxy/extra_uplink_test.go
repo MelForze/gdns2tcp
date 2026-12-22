@@ -6,6 +6,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -142,9 +143,12 @@ func uplinkUnitCfg(t *testing.T, host, port string) (config, *txtResolver) {
 // job's run rides ONE query — ADDITIONAL record with 4 frames, ACK of the
 // run's max seq advances the cursor past all four chunks at once.
 func TestExtraUplinkRunBundlesJobInOneQuery(t *testing.T) {
+	var captureMu sync.Mutex
 	var captures []axchgUplinkCapture
 	ip, port := startAxchgUplinkStub(t, func(cap axchgUplinkCapture, _ *dns.Msg) []string {
+		captureMu.Lock()
 		captures = append(captures, cap)
+		captureMu.Unlock()
 		return []string{"ACK " + cap.seq, "EMPTY"}
 	})
 	cfg, r := uplinkUnitCfg(t, ip, port)
@@ -170,6 +174,8 @@ func TestExtraUplinkRunBundlesJobInOneQuery(t *testing.T) {
 	if !job.done() || job.cursor != 4 {
 		t.Fatalf("cursor=%d, the run's ACK must advance it past all chunks", job.cursor)
 	}
+	captureMu.Lock()
+	defer captureMu.Unlock()
 	if len(captures) != 1 {
 		t.Fatalf("run of 4 chunks used %d queries, want 1 (C1 uplink)", len(captures))
 	}
@@ -202,9 +208,12 @@ func TestExtraUplinkRunBundlesJobInOneQuery(t *testing.T) {
 // section) gets the SAME sealed chunks re-sent as classic QNAME labels — one
 // chunk per query, byte-identical ciphertexts, no error surface.
 func TestExtraUplinkMalformedAnswerDowngradesSilently(t *testing.T) {
+	var captureMu sync.Mutex
 	var bundledFrames [][]byte
 	var classicSealed [][]byte
 	ip, port := startAxchgUplinkStub(t, func(cap axchgUplinkCapture, _ *dns.Msg) []string {
+		captureMu.Lock()
+		defer captureMu.Unlock()
 		if len(cap.extraTxt) > 0 {
 			cts, err := gproxy.DecodeExtraUplinkFrames(cap.extraTxt)
 			if err != nil {
@@ -264,6 +273,8 @@ func TestExtraUplinkMalformedAnswerDowngradesSilently(t *testing.T) {
 			t.Fatalf("classic re-send: %v", err)
 		}
 	}
+	captureMu.Lock()
+	defer captureMu.Unlock()
 	if len(classicSealed) != 3 {
 		t.Fatalf("classic phase used %d queries, want 3 (one chunk each)", len(classicSealed))
 	}

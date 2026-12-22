@@ -347,6 +347,11 @@ func (s *Server) prepareDownloadCache(path string, info os.FileInfo, now time.Ti
 	}
 	if buildErr == nil {
 		built.spoolPath = finalSpool
+		// Windows cannot rename a spool held open by this process. Publish
+		// its final name before retaining the descriptor used by cache reads.
+		built.spoolFile, buildErr = os.Open(finalSpool)
+	}
+	if buildErr == nil {
 		built.metaPath = filepath.Join(s.cacheDir, key+".json")
 		built.active = 1
 		built.lastMetaSave = now
@@ -445,13 +450,8 @@ func (s *Server) buildDownloadCache(path string, info os.FileInfo, sourceSize in
 		_ = os.Remove(spoolPath)
 		return downloadCacheEntry{}, fmt.Errorf("encoded download chunk count is out of range")
 	}
-	sf, sfErr := os.Open(spoolPath)
-	if sfErr != nil {
-		_ = os.Remove(spoolPath)
-		return downloadCacheEntry{}, sfErr
-	}
 	return downloadCacheEntry{
-		spoolPath: spoolPath, spoolFile: sf, mtime: info.ModTime(), size: sourceSize, sha256: sourceSHA,
+		spoolPath: spoolPath, mtime: info.ModTime(), size: sourceSize, sha256: sourceSHA,
 		encodedSize: encodedSize, chunkCount: chunkCount, lastAccess: now, expires: now.Add(s.cacheTTL),
 	}, nil
 }

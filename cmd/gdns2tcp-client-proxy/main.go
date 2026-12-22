@@ -1696,6 +1696,9 @@ func runBidirectionalTunnel(cfg config, tuning tunnelTuning, resolver *txtResolv
 		case <-done:
 		case <-internalStop:
 		}
+		// DNS admission waits on internalStop, so parent cancellation must
+		// release queued workers as well as interrupt the target socket.
+		stopAll()
 		_ = upstream.SetReadDeadline(time.Unix(1, 0))
 		_ = upstream.SetWriteDeadline(time.Unix(1, 0))
 	}()
@@ -2097,10 +2100,6 @@ func (j *awriteJob) planRun(cfg config, ts *tunnelSession) (chunks [][]byte, bun
 	}
 	return pending[:1], false
 }
-
-// maxSeq is the highest sequence number in the run — the one the server's
-// "ACK <seq>" echo must carry back once every chunk of this job is applied.
-func (j *awriteJob) maxSeq() uint64 { return j.seqs[len(j.seqs)-1] }
 
 // plaintextLen sums the plaintext bytes of the chunk span [from, to) — the
 // per-round uplink accounting.

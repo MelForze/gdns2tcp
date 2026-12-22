@@ -717,16 +717,26 @@ func TestSystemResolverAddressIsUsableWhenAvailable(t *testing.T) {
 }
 
 func TestRunClientPromotesTruncatedUDPProbeToTCP(t *testing.T) {
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	// An ephemeral UDP port may be excluded from TCP use on Windows.
+	// Ask TCP for a usable port first, then reserve the same UDP port.
+	var pc net.PacketConn
+	var ln net.Listener
+	var err error
+	for range 20 {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc, err = net.ListenPacket("udp", ln.Addr().String())
+		if err == nil {
+			break
+		}
+		_ = ln.Close()
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := pc.LocalAddr().(*net.UDPAddr)
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(addr.Port)))
-	if err != nil {
-		_ = pc.Close()
-		t.Fatal(err)
-	}
 	backend, err := dnsserver.New(newServerCfg(t, ""))
 	if err != nil {
 		_ = pc.Close()

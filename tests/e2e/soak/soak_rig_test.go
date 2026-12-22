@@ -29,11 +29,12 @@ type soakServer struct {
 // carries ordinary ops flags (e.g. -proxy-buf-bytes) for rig tuning.
 func soakStartServer(t *testing.T, domain, secret string, allowProxy bool, extra ...string) *soakServer {
 	t.Helper()
+	dnsPort, releaseDNSPort := soakReserveDNSPort(t)
 	s := &soakServer{
 		logs:    &logSpy{},
 		domain:  domain,
 		secret:  secret,
-		dnsPort: soakFreeUDPPort(t),
+		dnsPort: dnsPort,
 		pprofAdr: fmt.Sprintf(
 			"127.0.0.1:%d", soakFreeTCPPort(t)),
 		dataDir: t.TempDir(),
@@ -42,6 +43,7 @@ func soakStartServer(t *testing.T, domain, secret string, allowProxy bool, extra
 		s.socksAdr = fmt.Sprintf("127.0.0.1:%d", soakFreeTCPPort(t))
 	}
 	s.extra = extra
+	releaseDNSPort()
 	s.spawn(t)
 	t.Cleanup(func() { s.kill9() })
 	return s

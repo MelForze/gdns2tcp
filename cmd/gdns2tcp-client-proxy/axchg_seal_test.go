@@ -5,6 +5,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -78,6 +79,7 @@ func TestAxchgWriteChunkSealedExactlyOncePerSeq(t *testing.T) {
 	gproxy.EnableDictionaryCompression(true)
 	t.Cleanup(func() { gproxy.EnableDictionaryCompression(prevDict) })
 
+	var captureMu sync.Mutex
 	var captured [][]string
 	var seqs []string
 	var answerGate atomic.Bool
@@ -90,8 +92,10 @@ func TestAxchgWriteChunkSealedExactlyOncePerSeq(t *testing.T) {
 			return
 		}
 		seq, data := axchgWriteContent(t, request.Question[0].Name, request.Extra)
+		captureMu.Lock()
 		seqs = append(seqs, seq)
 		captured = append(captured, data)
+		captureMu.Unlock()
 		if !answerGate.Load() {
 			return // swallowed: the retry below must re-present the same run
 		}
@@ -166,6 +170,8 @@ func TestAxchgWriteChunkSealedExactlyOncePerSeq(t *testing.T) {
 		t.Fatalf("attempt 2: %v", err)
 	}
 
+	captureMu.Lock()
+	defer captureMu.Unlock()
 	if len(captured) != 2 {
 		t.Fatalf("want exactly 2 captured queries (one per attempt), got %d", len(captured))
 	}
@@ -199,16 +205,4 @@ func containsString(list []string, s string) bool {
 		}
 	}
 	return false
-}
-
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

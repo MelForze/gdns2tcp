@@ -112,7 +112,7 @@ func startUplinkRelay(t *testing.T, realIP, realPort string, tcp bool, sabotage 
 // section stops arriving (the live hop strips it — fallback signal seen).
 func startUplinkRelayLossy(t *testing.T, realIP, realPort string, dropAnswersPct, stripAfter int) (string, string, *atomic.Int64, *atomic.Int64) {
 	t.Helper()
-	var bundleSeen, answersDropped atomic.Int64
+	var bundleSeen, answersSeen, answersDropped atomic.Int64
 	sabotage := func(q *dns.Msg) (bool, bool) {
 		if queryBundleFrames(q) > 0 {
 			if bundleSeen.Add(1) <= int64(stripAfter) {
@@ -139,7 +139,10 @@ func startUplinkRelayLossy(t *testing.T, realIP, realPort string, dropAnswersPct
 		client := dns.Client{Net: "udp", Timeout: 2 * time.Second, UDPSize: 8192}
 		resp, _, err := client.Exchange(q, net.JoinHostPort(realIP, realPort))
 		if err == nil {
-			if answersDropped.Add(0) >= 0 && (time.Now().UnixNano()%100) < int64(dropAnswersPct) {
+			// Spread losses deterministically across each hundred answers.
+			// UnixNano()%100 is always zero with Windows' 100 ns wall clock,
+			// which turned a 5% loss fixture into a complete blackhole.
+			if (answersSeen.Add(1)%100)*int64(dropAnswersPct)%100 < int64(dropAnswersPct) {
 				answersDropped.Add(1)
 				return // lost answer — the live forwarder's exact policy
 			}
@@ -172,7 +175,9 @@ func uplinkE2EAgent(t *testing.T, cfg config) *syncLog {
 		// one axchg call — the worker retry loop must SEE the sabotage.
 		cfg.protocolMode.Store(agentProtocolV2)
 	}
-	cfg.retries = 1
+	if cfg.retries < 1 {
+		cfg.retries = 1
+	}
 	cfg.pollMin = time.Millisecond
 	cfg.pollMax = 10 * time.Millisecond
 	cfg.targetTimeout = time.Second
@@ -429,6 +434,9 @@ func bulkLossyOnce(t *testing.T, stripAfter int) {
 	op := socks5Connect(t, socks, secret, target)
 	defer op.Close()
 	uplinkE2ETransfer(t, op, 2*1024*1024)
+	if dropped.Load() == 0 {
+		t.Fatal("lossy relay did not drop any answers")
+	}
 	log := logSink.String()
 	t.Logf("bundles seen=%d answers dropped=%d", bundles.Load(), dropped.Load())
 	if strings.Contains(log, "axchg cid=") {

@@ -273,7 +273,7 @@ func parseTXTSegmentsExtra(resp []byte, expectID uint16, expectName string) ([]s
 		return nil, nil, errors.New("no TXT response")
 	}
 	var extra []string
-	pos, extra = walkExtraSectionTXT(resp, pos, nscount+arcount)
+	_, extra = walkExtraSectionTXT(resp, pos, nscount+arcount)
 	return out, extra, nil
 }
 

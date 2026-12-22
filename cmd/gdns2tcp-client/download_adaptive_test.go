@@ -36,6 +36,7 @@ func TestDownloadAdaptsToDNSConcurrencyLimit(t *testing.T) {
 	var overloadUntil time.Time
 	proxy := &dns.Server{PacketConn: pc, Net: "udp", Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		isData := strings.Contains(q.Question[0].Name, ".d.")
+		var resp *dns.Msg
 		if isData {
 			mu.Lock()
 			active++
@@ -45,7 +46,6 @@ func TestDownloadAdaptsToDNSConcurrencyLimit(t *testing.T) {
 				overloadUntil = time.Now().Add(time.Second)
 			}
 			mu.Unlock()
-			defer func() { mu.Lock(); active--; mu.Unlock() }()
 			time.Sleep(100 * time.Millisecond)
 			mu.Lock()
 			overload := time.Now().Before(overloadUntil)
@@ -54,15 +54,26 @@ func TestDownloadAdaptsToDNSConcurrencyLimit(t *testing.T) {
 			}
 			mu.Unlock()
 			if overload {
-				resp := new(dns.Msg)
+				resp = new(dns.Msg)
 				resp.SetRcode(q, dns.RcodeServerFailure)
-				_ = w.WriteMsg(resp)
-				return
 			}
 		}
-		client := &dns.Client{Net: "udp", Timeout: time.Second}
-		resp, _, err := client.Exchange(q, net.JoinHostPort(ip, port))
-		if err == nil {
+		if resp == nil {
+			client := &dns.Client{Net: "udp", Timeout: time.Second}
+			var err error
+			resp, _, err = client.Exchange(q, net.JoinHostPort(ip, port))
+			if err != nil {
+				resp = nil
+			}
+		}
+		if isData {
+			// The client may send a replacement as soon as the reply arrives,
+			// before this handler returns. Stop counting completed work first.
+			mu.Lock()
+			active--
+			mu.Unlock()
+		}
+		if resp != nil {
 			_ = w.WriteMsg(resp)
 		}
 	})}

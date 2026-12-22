@@ -134,6 +134,33 @@ func soakFreeUDPPort(t *testing.T) int {
 	return port
 }
 
+// soakReserveDNSPort holds the same port on TCP and UDP until release is
+// called. Keep both reservations while selecting the other server ports.
+func soakReserveDNSPort(t *testing.T) (int, func()) {
+	t.Helper()
+	var lastErr error
+	for range 20 {
+		tcp, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		udp, err := net.ListenPacket("udp", tcp.Addr().String())
+		if err != nil {
+			lastErr = err
+			_ = tcp.Close()
+			continue
+		}
+		release := func() {
+			_ = udp.Close()
+			_ = tcp.Close()
+		}
+		t.Cleanup(release)
+		return tcp.Addr().(*net.TCPAddr).Port, release
+	}
+	t.Fatalf("reserve a shared TCP/UDP DNS port: %v", lastErr)
+	return 0, func() {}
+}
+
 // soakFreeTCPPort is the TCP counterpart.
 func soakFreeTCPPort(t *testing.T) int {
 	t.Helper()

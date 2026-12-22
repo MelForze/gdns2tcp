@@ -344,14 +344,47 @@ func New(cfg Config) (*Server, error) {
 	return server, nil
 }
 
-// Shutdown closes the SOCKS5 listener (if any) and tears down every live
-// proxy tunnel. Idempotent. Returns immediately if proxy is disabled.
+// Shutdown stops background work, closes proxy tunnels and transfer files,
+// and removes unfinished uploads. Durable download cache files are preserved.
+// Stop accepting DNS requests before calling Shutdown. Idempotent.
 func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.janitorStop)
 		<-s.janitorDone
 		s.proxyShutdown()
+		s.closeTransferFiles()
 	})
+}
+
+func (s *Server) closeTransferFiles() {
+	s.mu.Lock()
+	uploads := s.uploads
+	s.uploads = make(map[string]*uploadState)
+	clear(s.downloads)
+	var cacheFiles []*os.File
+	for key, entry := range s.downloadCache {
+		if entry.spoolFile != nil {
+			cacheFiles = append(cacheFiles, entry.spoolFile)
+			entry.spoolFile = nil
+			s.downloadCache[key] = entry
+		}
+	}
+	s.mu.Unlock()
+
+	for _, state := range uploads {
+		state.mu.Lock()
+		state.closed = true
+		spool, spoolPath := state.spool, state.spoolPath
+		state.spool = nil
+		state.mu.Unlock()
+		if spool != nil {
+			_ = spool.Close()
+		}
+		_ = os.Remove(spoolPath)
+	}
+	for _, f := range cacheFiles {
+		_ = f.Close()
+	}
 }
 
 func (s *Server) startJanitor() {

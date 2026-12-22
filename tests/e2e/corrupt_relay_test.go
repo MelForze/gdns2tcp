@@ -70,10 +70,6 @@ func (r *corruptRelay) corruptedCounts() (resp, query int) {
 	return r.respCorrupt, r.queryCorrupt
 }
 
-// setDisabled lets a test toggle corruption off mid-run (some recovery
-// scenarios start hostile, then heal).
-func (r *corruptRelay) setDisabled(v bool) { r.disabled.Store(v) }
-
 func (r *corruptRelay) stop() {
 	r.stopOnce.Do(func() { _ = r.ln.Close() })
 	r.wg.Wait()

@@ -91,10 +91,10 @@ func startEmbeddedServer(t *testing.T) (dnsIP, dnsPort, socksAddr string, secret
 	}()
 	t.Cleanup(func() {
 		_ = socksLn.Close()
-		srv.Shutdown()
 		_ = dnsSrv.Shutdown()
-		socksWG.Wait()
 		dnsWG.Wait()
+		srv.Shutdown()
+		socksWG.Wait()
 	})
 
 	addr := pc.LocalAddr().(*net.UDPAddr)
@@ -164,6 +164,8 @@ type testAgent struct {
 	mu      sync.Mutex
 	stopped bool
 	wg      sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
 func startTestAgent(t *testing.T, cfg config) *testAgent {
@@ -218,11 +220,15 @@ func (a *testAgent) startTunnel(cid, target, pollID string, v2 bool) {
 		a.mu.Unlock()
 		return
 	}
+	if a.ctx == nil {
+		a.ctx, a.cancel = context.WithCancel(context.Background())
+	}
+	ctx := a.ctx
 	a.wg.Add(1)
 	a.mu.Unlock()
 	go func() {
 		defer a.wg.Done()
-		handleTunnel(a.cfg, a.resolver, cid, target, pollID, v2)
+		handleTunnelContext(ctx, a.cfg, a.resolver, cid, target, pollID, v2)
 	}()
 }
 
@@ -232,6 +238,9 @@ func (a *testAgent) stopAndWait(t *testing.T) {
 	if !a.stopped {
 		a.stopped = true
 		close(a.stop)
+		if a.cancel != nil {
+			a.cancel()
+		}
 		a.resolver.close()
 	}
 	a.mu.Unlock()
@@ -246,6 +255,47 @@ func (a *testAgent) stopAndWait(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("agent goroutines did not stop")
 	}
+}
+
+func TestAgentHarnessStopsActiveTunnel(t *testing.T) {
+	ip, port, socks, secret := startEmbeddedServer(t)
+	target := echoUpstream(t)
+	scheduler := newFairQueryScheduler(1)
+	release, err := scheduler.acquire("held", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	agent := startTestAgent(t, config{
+		domain:         "files.test",
+		pass:           secret,
+		dnsServer:      ip,
+		dnsPort:        port,
+		udpOnly:        true,
+		retries:        1,
+		pollMin:        time.Millisecond,
+		pollMax:        10 * time.Millisecond,
+		targetTimeout:  time.Second,
+		queryScheduler: scheduler,
+	})
+	op := socks5Connect(t, socks, secret, target)
+	defer op.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		scheduler.mu.Lock()
+		waiting := len(scheduler.queues) > 0
+		scheduler.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("tunnel pumps did not reach DNS admission")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Leave the operator connection open and DNS admission blocked:
+	// shutdown must cancel the pumps, not wait for traffic or a free slot.
+	agent.stopAndWait(t)
 }
 
 // TestParseFlagsDefaults pins the agent's defaults.

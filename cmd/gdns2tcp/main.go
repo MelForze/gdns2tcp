@@ -229,9 +229,9 @@ func run() error {
 	case <-ctx.Done():
 		log.Printf("received shutdown signal, stopping gracefully…")
 	}
-	server.Shutdown()
 	_ = udpSrv.Shutdown()
 	_ = tcpSrv.Shutdown()
+	server.Shutdown()
 	if firstErr != nil {
 		return fmt.Errorf("dns server stopped: %w", firstErr)
 	}
