@@ -249,9 +249,10 @@ func TestSoakStability(t *testing.T) {
 	all = append(all, final)
 	sampleMu.Unlock()
 
+	fast, calm, slow := src.counts()
 	mu.Lock()
 	t.Logf("soak summary: %d echo+GET pairs completed (plus warm-up 1 pair), %d samples over window=%v; agent rounds advanced %d during the window; source completed: fast=%d calm=%d slow=%d",
-		pairs, len(all), window, final.AgentRounds-baseline.AgentRounds, src.fast, src.calm, src.slow)
+		pairs, len(all), window, final.AgentRounds-baseline.AgentRounds, fast, calm, slow)
 	failCopy := append([]string(nil), failures...)
 	mu.Unlock()
 	if len(failCopy) > 0 {

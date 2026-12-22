@@ -167,6 +167,47 @@ type soakSource struct {
 	fast int // completed FAST transfers
 }
 
+func (s *soakSource) counts() (fast, calm, slow int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fast, s.calm, s.slow
+}
+
+func TestSoakSourceCountsConcurrentSnapshot(t *testing.T) {
+	src := &soakSource{}
+	const updates = 1000
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range updates {
+			src.mu.Lock()
+			src.fast++
+			src.calm += 2
+			src.slow += 3
+			src.mu.Unlock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range updates {
+			fast, calm, slow := src.counts()
+			if calm != 2*fast || slow != 3*fast {
+				t.Errorf("inconsistent source counts: fast=%d calm=%d slow=%d", fast, calm, slow)
+				return
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+	if fast, calm, slow := src.counts(); fast != updates || calm != 2*updates || slow != 3*updates {
+		t.Fatalf("wrong final source counts: fast=%d calm=%d slow=%d", fast, calm, slow)
+	}
+}
+
 func soakStartSource(t *testing.T) *soakSource {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
