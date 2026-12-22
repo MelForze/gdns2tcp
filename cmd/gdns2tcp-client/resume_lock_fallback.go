@@ -19,11 +19,23 @@ type resumeFileLock struct {
 	file *os.File
 }
 
+// A short blocking slice retains the portable implementation's stale-owner
+// recovery, while the context-aware caller can cancel between slices.
+func tryResumeFileLock(path string) (*resumeFileLock, error) {
+	return acquireResumeFileLockUntil(path, false, time.Now().Add(10*time.Millisecond))
+}
+
 func acquireResumeFileLock(path string, nonBlocking bool) (*resumeFileLock, error) {
-	lockPath := path + ".owner"
 	const maxWait = 30 * time.Second
-	deadline := time.Now().Add(maxWait)
+	return acquireResumeFileLockUntil(path, nonBlocking, time.Now().Add(maxWait))
+}
+
+func acquireResumeFileLockUntil(path string, nonBlocking bool, deadline time.Time) (*resumeFileLock, error) {
+	lockPath := path + ".owner"
 	for {
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("timed out waiting for resume lock %s: %w", lockPath, os.ErrDeadlineExceeded)
+		}
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err == nil {
 			return &resumeFileLock{path: lockPath, file: f}, nil
@@ -39,14 +51,17 @@ func acquireResumeFileLock(path string, nonBlocking bool) (*resumeFileLock, erro
 				stale := lockPath + ".stale"
 				if os.Rename(lockPath, stale) == nil {
 					_ = os.Remove(stale)
+					continue
 				}
-				continue
 			}
 		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timed out waiting for resume lock %s", lockPath)
+		delay := time.Until(deadline)
+		if delay > 100*time.Millisecond {
+			delay = 100 * time.Millisecond
 		}
-		time.Sleep(100 * time.Millisecond)
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 	}
 }
 

@@ -86,8 +86,8 @@ func fakeTCPDNS(t *testing.T) (addr string, stop func()) {
 					if _, err := io.ReadFull(conn, buf); err != nil {
 						return
 					}
-					id := binary.BigEndian.Uint16(buf[:2])
-					resp := makeTXTResp(id, "OK")
+					req := append([]byte(nil), buf...)
+					resp := makeTXTResp(req, "OK")
 					var out [2]byte
 					binary.BigEndian.PutUint16(out[:], uint16(len(resp)))
 					if _, err := conn.Write(out[:]); err != nil {
@@ -103,16 +103,69 @@ func fakeTCPDNS(t *testing.T) (addr string, stop func()) {
 	return ln.Addr().String(), func() { _ = ln.Close() }
 }
 
-func makeTXTResp(id uint16, payload string) []byte {
+// makeTXTResp builds a QR=1 TXT answer for query q, echoing its question
+// section the way real resolvers do — strict parsers match answers against
+// the question, so a QDCOUNT=0 stub is not a realistic response shape.
+// TestParseTXTResponseQuestionMatch pins the response-matching hardening: a
+// response is only accepted for the exact question that was asked.  A
+// forwarding resolver that jumbles parallel answers, or a reflected query
+// (QR=0), satisfies the 16-bit ID check alone — without the QNAME check those
+// substituted bytes reached the transfer and were caught only by the final
+// file HMAC after the whole download had been wasted.
+func TestParseTXTResponseQuestionMatch(t *testing.T) {
+	q, err := buildTXTQuery("real.example.test", 0x1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := makeTXTResp(q, "payload")
+
+	// Exact match (and DNS case/trailing-dot insensitivity) is accepted.
+	for _, want := range []string{"real.example.test", "REAL.EXAMPLE.TEST", "Real.Example.Test.", "real.example.test."} {
+		if _, err := parseTXTResponse(resp, 0x1234, want); err != nil {
+			t.Fatalf("parse with question %q: %v", want, err)
+		}
+	}
+
+	// Answer to a different question (same ID): rejected, even though the
+	// payload length is identical.
+	if _, err := parseTXTResponse(resp, 0x1234, "other.example.test"); err == nil || !strings.Contains(err.Error(), "question mismatch") {
+		t.Fatalf("want question mismatch error, got %v", err)
+	}
+
+	// A reflected query delivered as its own answer: QR=0 -> rejected.
+	reflected := append([]byte(nil), q...)
+	if _, err := parseTXTResponse(reflected, 0x1234, "real.example.test"); err == nil || !strings.Contains(err.Error(), "not a response") {
+		t.Fatalf("want QR=0 rejection, got %v", err)
+	}
+
+	// A response with no question section is not a valid answer shape.
+	noQuestion := append([]byte(nil), resp...)
+	binary.BigEndian.PutUint16(noQuestion[4:6], 0)
+	if _, err := parseTXTResponse(noQuestion, 0x1234, "real.example.test"); err == nil || !strings.Contains(err.Error(), "no question section") {
+		t.Fatalf("want missing-question rejection, got %v", err)
+	}
+
+	// Empty expected name is never matched.
+	if _, err := parseTXTResponse(resp, 0x1234, ""); err == nil {
+		t.Fatal("empty expected question name must be rejected")
+	}
+}
+
+func makeTXTResp(q []byte, payload string) []byte {
+	id := binary.BigEndian.Uint16(q)
 	resp := make([]byte, 0, 64)
-	// header: ID, QR=1, ANCOUNT=1
+	// header: ID, QR=1, QDCOUNT=1, ANCOUNT=1
 	var hdr [12]byte
 	binary.BigEndian.PutUint16(hdr[0:2], id)
 	hdr[2] = 0x80
+	binary.BigEndian.PutUint16(hdr[4:6], 1)
 	binary.BigEndian.PutUint16(hdr[6:8], 1)
 	resp = append(resp, hdr[:]...)
-	// name=root, TYPE=TXT, CLASS=IN, TTL=0
-	resp = append(resp, 0x00)
+	if nameEnd, err := skipDNSName(q, 12); err == nil && nameEnd+4 <= len(q) {
+		resp = append(resp, q[12:nameEnd+4]...) // echo question section
+	}
+	// answer name: pointer to the question, TYPE=TXT, CLASS=IN, TTL=0
+	resp = append(resp, 0xC0, 0x0C)
 	resp = append(resp, 0x00, 16, 0x00, 1, 0, 0, 0, 0)
 	rdlen := 1 + len(payload)
 	resp = append(resp, byte(rdlen>>8), byte(rdlen))
@@ -350,7 +403,7 @@ func TestExchangeUDPReadsFullDatagram(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	got, err := parseTXTResponse(respBytes, 4242)
+	got, err := parseTXTResponse(respBytes, 4242, "big.example.test")
 	if err != nil {
 		t.Fatalf("parseTXTResponse: %v", err)
 	}
@@ -426,7 +479,7 @@ func TestUDPPoolTimeoutDoesNotPoisonNextExchange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second exchange after a timed-out one: %v", err)
 	}
-	value, err := parseTXTResponse(resp, 0x2C5C)
+	value, err := parseTXTResponse(resp, 0x2C5C, "fresh.example.test")
 	release()
 	if err != nil {
 		t.Fatalf("parse second response: %v", err)
@@ -471,7 +524,7 @@ func TestUDPPoolSocketReuseAndClose(t *testing.T) {
 		if err != nil {
 			t.Fatalf("exchange %d: %v", i, err)
 		}
-		if _, err := parseTXTResponse(resp, 4242); err != nil {
+		if _, err := parseTXTResponse(resp, 4242, "reuse.example.test"); err != nil {
 			t.Fatalf("exchange %d parse: %v", i, err)
 		}
 		release()

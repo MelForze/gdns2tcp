@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,6 +66,24 @@ const (
 	proxyResponseTTL      = 30 * time.Second
 	maxProxyResponseCache = 512
 	maxOutboundUnacked    = 128
+
+	// readRetransmitMinDelay floors how long a retained (read-ACK pending)
+	// outbound chunk may sit before a fresh poll re-sends it. The read ACK
+	// is latent by design — it piggybacks on a LATER request and only
+	// advances after the agent wrote the bytes to its target — so on a
+	// healthy channel every delivered chunk is "un-acked" for at least one
+	// round-trip plus the agent's reorder/write queue. Re-sending during
+	// that window is a duplicate pull: the agent's seq reorder drops the
+	// copy (byte-exact target stream) but burns a DNS round and double-
+	// counts the payload (O1/O3: down carried 1.2-2.4x the useful bytes at
+	// 0% loss). 250 ms matches the agent-side query RTO floor; a genuinely
+	// lost answer is re-sent after this delay instead of on the very next
+	// poll.
+	readRetransmitMinDelay = 250 * time.Millisecond
+	// readRetransmitMaxDelay caps the (per-conn adaptive) retransmit delay
+	// so a chatty pipeline that keeps ACKing late cannot push recovery of a
+	// lost chunk out unboundedly.
+	readRetransmitMaxDelay = 8 * time.Second
 )
 
 // reverseConn carries one tunnel: the operator's local TCP socket on one end
@@ -82,11 +101,16 @@ const (
 const awriteWindow = 512
 
 type reverseConn struct {
-	target     string // "host:port" — agent dials this
-	operator   net.Conn
-	aead       cipher.AEAD
+	target   string // "host:port" — agent dials this
+	operator net.Conn
+	aead     cipher.AEAD
+	// codec is the compression codec for this tunnel's payload chunks. It
+	// starts as the process-wide shared Compressor and is swapped once the
+	// agent ships a per-stream dictionary (adict, A5) — the replacement
+	// still decodes 0x00/0x01/0x02 frames, so in-flight chunks stay valid
+	// across the swap. Atomic: hot Encode/Decode run without rc.mu.
+	codec      atomic.Pointer[gproxy.Compressor]
 	sessionKey [32]byte
-	compressor *gproxy.Compressor
 	mu         sync.Mutex
 	// writeMu serialises the writev to rc.operator so concurrent awrite/
 	// axchg drains don't interleave bytes on the operator socket. It's
@@ -98,8 +122,41 @@ type reverseConn struct {
 	seqOpToA    uint64 // next aread seq to issue
 	oooWrite    map[uint64][]byte
 	agentClosed bool
+	agentEOF    bool // target finished sending; operator may still send requests
 	opClosed    bool
 	expires     time.Time
+
+	// Compact-wire (v4) slot alias. cid is the full 16-hex identity that key
+	// derivation binds to; slot, once assigned at the v4 aopen handshake, is
+	// a 3-hex label carrying the same identity with 13 fewer QNAME chars on
+	// every subsequent query. Registered as an alias entry in
+	// reverseState.conns so every lookup path works unchanged.
+	cid  string
+	slot string
+
+	// Per-stream dictionary assembly (A5). The agent ships its raw-content
+	// dictionary in adict chunks (authenticated, replay-safe by idempotent
+	// byte placement, fingerprint-keyed against cross-dict mixing); on
+	// completion the codec above is swapped to one that decodes 0x03 frames
+	// with this dictionary. All guarded by rc.mu.
+	dictBuf   []byte
+	dictCover []byte
+	dictHave  int
+	dictDone  bool
+	// dictTargetFP is the ownership key of the current reassembly: the fp
+	// label of the first accepted fragment (gproxy.AdictFPLabel). A
+	// fragment announcing any other fingerprint is a foreign dictionary
+	// and is rejected before it contributes a single byte.
+	dictTargetFP uint32
+	// dictFP is the fingerprint of the INSTALLED dictionary (valid once
+	// dictDone); late duplicates and the fingerprinted "DONE" replies key
+	// off it.
+	dictFP uint32
+
+	// readRatioHint is the downlink packer's fitted plaintext/encoded ratio
+	// (A4c) — the symmetric twin of the agent's write-side ratioHint in
+	// pickWriteChunkLen. Guarded by rc.mu with the drain.
+	readRatioHint float64
 
 	// Lease/open negotiation.  New agents include a unique poll ID in apoll
 	// and then send aopen once the target dial succeeds or fails.  Legacy
@@ -121,11 +178,18 @@ type reverseConn struct {
 	responseCache map[uint64]*cachedProxyResponse
 	// outbound holds server->agent chunks until the agent acknowledges the
 	// highest contiguous sequence it has written to the local target.
-	outbound               map[uint64]outboundProxyResponse
-	outboundPlainBytes     int
-	outboundReservedBytes  int
-	outboundInFlight       int
-	readAck                uint64
+	outbound              map[uint64]outboundProxyResponse
+	outboundPlainBytes    int
+	outboundReservedBytes int
+	outboundInFlight      int
+	readAck               uint64
+	// readRTT/readRTTVar track the observed chunk commit -> read ACK
+	// latency (RFC 6298-style EWMA, O3). They size the retransmit delay for
+	// retained outbound chunks: on a healthy channel an ACK lands within
+	// about one delivery+ack cycle, so re-sending earlier is always a
+	// duplicate. Guarded by rc.mu with the drain.
+	readRTT                time.Duration
+	readRTTVar             time.Duration
 	lastPayloadTime        atomic.Int64
 	operatorWritesInFlight atomic.Int32
 
@@ -185,6 +249,12 @@ type cachedProxyResponse struct {
 type outboundProxyResponse struct {
 	segments   []string
 	plainBytes int
+	// lastSent/sends pace the re-send of a retained chunk that the agent has
+	// not acknowledged yet (O3): lastSent stamps the most recent delivery
+	// attempt and drives the retransmit timer; sends feeds the per-send
+	// exponential backoff.
+	lastSent time.Time
+	sends    int
 }
 
 // signalOneReaderLocked wakes a single parked aread/axchg — the one that
@@ -288,6 +358,24 @@ func (rc *reverseConn) drainContiguousWritesLocked(maxBatch int) net.Buffers {
 // A short write (n < total bytes) means the operator stream is now
 // truncated relative to seqAgentIn and unrecoverable; we surface it as an
 // error so the caller tears the tunnel down.
+//
+// Every failure ships a machine-scannable marker (opwrite-timeout /
+// opwrite-eof / opwrite-shortv) so a live `ERR write` teardown can be
+// classified without a code dive — this is the distinction that separates
+// the rare curl_rc=28 / curl_rc=52 class ("eternal pause" semantics) from a
+// plain operator-side disconnect. The marker text is part of the telemetry
+// surface; do not rename it inline without a corresponding UPGRADE.md record.
+type operatorWriteError struct {
+	cause string
+	err   error
+}
+
+func (e *operatorWriteError) Error() string {
+	return fmt.Sprintf("%s: %v", e.cause, e.err)
+}
+
+func (e *operatorWriteError) Unwrap() error { return e.err }
+
 func (rc *reverseConn) commitOperatorWrite(batch net.Buffers) error {
 	defer rc.operatorWritesInFlight.Add(-1)
 	want := int64(0)
@@ -298,10 +386,13 @@ func (rc *reverseConn) commitOperatorWrite(batch net.Buffers) error {
 	n, err := batch.WriteTo(rc.operator)
 	rc.operator.SetWriteDeadline(time.Time{})
 	if err != nil {
-		return err
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			return &operatorWriteError{"opwrite-timeout", err}
+		}
+		return &operatorWriteError{"opwrite-eof", err}
 	}
 	if n != want {
-		return fmt.Errorf("short writev: wrote %d of %d", n, want)
+		return &operatorWriteError{"opwrite-shortv", fmt.Errorf("short writev: wrote %d of %d", n, want)}
 	}
 	rc.lastPayloadTime.Store(time.Now().UnixNano())
 	return nil
@@ -602,8 +693,10 @@ func (rc *reverseConn) finishResponseSegments(nonce uint64, writeStatus string, 
 
 // applyReadAck drops only chunks the agent has confirmed as written to its
 // upstream target.  Chunks remain available across a lost DNS response.
-// rc.mu must be held by the caller.
-func (rc *reverseConn) applyReadAck(ack uint64) {
+// The ACK also completes a delivery+ack round-trip sample for the retained
+// chunk it frees (O3), calibrating readRetransmitDelayLocked. rc.mu must be
+// held by the caller.
+func (rc *reverseConn) applyReadAck(ack uint64, now time.Time) {
 	if ack <= rc.readAck {
 		return
 	}
@@ -611,6 +704,15 @@ func (rc *reverseConn) applyReadAck(ack uint64) {
 	freed := false
 	for seq, retained := range rc.outbound {
 		if seq <= ack {
+			// The ACK proves the agent received the copy of this seq sent
+			// at lastSent and had it written to the target by now: one
+			// delivery+ack latency sample. Synthetic zero stamps (tests,
+			// untracked entries) and backwards clocks are skipped.
+			if !retained.lastSent.IsZero() {
+				if sample := now.Sub(retained.lastSent); sample > 0 {
+					rc.noteReadAckLatency(sample)
+				}
+			}
 			rc.outboundPlainBytes -= retained.plainBytes
 			delete(rc.outbound, seq)
 			freed = true
@@ -624,6 +726,89 @@ func (rc *reverseConn) applyReadAck(ack uint64) {
 	}
 }
 
+// noteReadAckLatency folds one delivery+ack latency sample into the EWMA
+// (RFC 6298 weighting). Caller must hold rc.mu.
+func (rc *reverseConn) noteReadAckLatency(sample time.Duration) {
+	if rc.readRTT == 0 {
+		rc.readRTT = sample
+		rc.readRTTVar = sample / 2
+		return
+	}
+	diff := sample - rc.readRTT
+	if diff < 0 {
+		diff = -diff
+	}
+	rc.readRTTVar = (3*rc.readRTTVar + diff) / 4
+	rc.readRTT = (7*rc.readRTT + sample) / 8
+}
+
+// readRetransmitDelayLocked is how long a retained outbound chunk must wait
+// after its last delivery before a fresh poll may re-send it. Sized from the
+// observed ACK latency so a slow-but-healthy pipeline (big reorder writes,
+// slow target) does not look like loss; floored at readRetransmitMinDelay so
+// the first re-send of a genuinely lost answer never races its own ACK.
+// Caller must hold rc.mu.
+func (rc *reverseConn) readRetransmitDelayLocked() time.Duration {
+	delay := rc.readRTT + 4*rc.readRTTVar
+	if delay < readRetransmitMinDelay {
+		delay = readRetransmitMinDelay
+	}
+	if delay > readRetransmitMaxDelay {
+		delay = readRetransmitMaxDelay
+	}
+	return delay
+}
+
+// retransmitReadyOldestLocked returns the oldest un-acked retained outbound
+// chunk for re-delivery, but only once its retransmit timer has elapsed
+// since the last delivery (O3). A retained chunk whose ACK is merely in
+// flight must NOT be re-sent: the agent already has it and a re-send only
+// double-counts the payload while wasting the round (see
+// readRetransmitMinDelay). The oldest un-acked chunk is the only candidate:
+// it is the gap that blocks the agent's reorder buffer, so re-sending any
+// younger seq is pure duplication. Re-sending stamps lastSent so the next
+// pass waits another full delay. Caller must hold rc.mu. Returns nil when
+// nothing is re-send-worthy (no un-acked chunk, or the timer has not run).
+func (rc *reverseConn) retransmitReadyOldestLocked(now time.Time) []string {
+	var (
+		seq    uint64
+		retain outboundProxyResponse
+		found  bool
+	)
+	for candidate, retained := range rc.outbound {
+		if candidate <= rc.readAck {
+			continue
+		}
+		if !found || candidate < seq {
+			seq, retain, found = candidate, retained, true
+		}
+	}
+	if !found {
+		return nil
+	}
+	// Zero stamp = no send bookkeeping (synthetic entry): treat as ancient
+	// and re-send immediately, matching pre-O3 semantics for direct tests.
+	if !retain.lastSent.IsZero() {
+		// Back off exponentially per delivery so a long outage re-sends at
+		// a bounded rate instead of one copy per poll.
+		delay := rc.readRetransmitDelayLocked()
+		for i := 1; i < retain.sends; i++ {
+			delay *= 2
+			if delay >= readRetransmitMaxDelay {
+				delay = readRetransmitMaxDelay
+				break
+			}
+		}
+		if now.Sub(retain.lastSent) < delay {
+			return nil
+		}
+	}
+	retain.lastSent = now
+	retain.sends++
+	rc.outbound[seq] = retain
+	return retain.segments
+}
+
 func (rc *reverseConn) signalOpen(status byte) {
 	rc.openOnce.Do(func() {
 		rc.openStatus = status
@@ -635,9 +820,18 @@ func (rc *reverseConn) signalOpen(status byte) {
 // queues and the SOCKS5 TCP listener's state.
 type reverseState struct {
 	mu       sync.Mutex
-	conns    map[string]*reverseConn // cid → conn
+	conns    map[string]*reverseConn // cid → conn (plus 3-hex v4 slot aliases)
 	pending  []*reverseConn          // FIFO of cids awaiting an agent
 	pendCids map[*reverseConn]string // reverse lookup
+	slotSeq  uint32                  // next compact-wire slot candidate
+	slotLive int                     // slot aliases currently in conns (capacity math)
+
+	// Agent-initiated opens (rconnect, TIER F): opening dedups concurrent
+	// rconnect queries per cid (at most one dial per cid), closedCids refuses
+	// replays of finished/failed opens so a recycled QNAME can never resurrect
+	// or re-dial a tunnel. Both guarded by mu.
+	opening    map[string]*reverseOpenFlight
+	closedCids map[string]time.Time
 
 	maxBufCap      int
 	maxConns       int
@@ -664,9 +858,16 @@ type reverseState struct {
 	// is enough for a human admin to notice.
 	authFailLogMu   sync.Mutex
 	lastAuthFailLog map[string]time.Time
+
+	// Per-source-IP concurrent-connection cap on the SOCKS5 listener
+	// (-socks-max-conn-per-ip): blunts drive-by abuse of an intentionally
+	// open relay without touching the DNS hot path (own mutex).
+	maxConnPerIP int
+	perIPMu      sync.Mutex
+	perIP        map[string]int
 }
 
-func newReverseState(maxBufCap, maxConns int, watchdog time.Duration, logger interface {
+func newReverseState(maxBufCap, maxConns int, watchdog time.Duration, maxConnPerIP int, logger interface {
 	Printf(format string, v ...interface{})
 }) *reverseState {
 	if maxBufCap <= 0 {
@@ -681,6 +882,8 @@ func newReverseState(maxBufCap, maxConns int, watchdog time.Duration, logger int
 	return &reverseState{
 		conns:           make(map[string]*reverseConn),
 		pendCids:        make(map[*reverseConn]string),
+		opening:         make(map[string]*reverseOpenFlight),
+		closedCids:      make(map[string]time.Time),
 		maxBufCap:       maxBufCap,
 		maxConns:        maxConns,
 		watchdogWindow:  watchdog,
@@ -689,6 +892,37 @@ func newReverseState(maxBufCap, maxConns int, watchdog time.Duration, logger int
 		agentReady:      make(chan struct{}),
 		knownAgents:     make(map[string]time.Time),
 		lastAuthFailLog: make(map[string]time.Time),
+		maxConnPerIP:    maxConnPerIP,
+	}
+}
+
+// acquireConnPerIP reserves one concurrent-connection slot for ip under
+// the configured cap. limit <= 0 means unlimited. The map is small (one
+// entry per active SOCKS source IP) and touched only on accept/close.
+func (r *reverseState) acquireConnPerIP(ip string, limit int) bool {
+	if limit <= 0 {
+		return true
+	}
+	r.perIPMu.Lock()
+	defer r.perIPMu.Unlock()
+	if r.perIP == nil {
+		r.perIP = make(map[string]int)
+	}
+	if r.perIP[ip] >= limit {
+		return false
+	}
+	r.perIP[ip]++
+	return true
+}
+
+// releaseConnPerIP returns the slot reserved by acquireConnPerIP.
+func (r *reverseState) releaseConnPerIP(ip string) {
+	r.perIPMu.Lock()
+	defer r.perIPMu.Unlock()
+	if n := r.perIP[ip]; n <= 1 {
+		delete(r.perIP, ip)
+	} else {
+		r.perIP[ip] = n - 1
 	}
 }
 
@@ -927,6 +1161,13 @@ func (s *Server) HandleSOCKS5OperatorForTest(conn net.Conn) {
 
 func (s *Server) handleSOCKS5Operator(conn net.Conn) {
 	defer conn.Close()
+	s.metrics.SOCKSConnections.Add(1)
+	ip := clientID(conn.RemoteAddr())
+	if !s.reverse.acquireConnPerIP(ip, s.reverse.maxConnPerIP) {
+		s.logger.Printf("socks5 [E4c:per-ip-cap] connection cap (%d) reached for %s", s.reverse.maxConnPerIP, ip)
+		return // deferred conn.Close runs; no SOCKS bytes are read
+	}
+	defer s.reverse.releaseConnPerIP(ip)
 	tuneTCPConn(conn) // Шаг G: kill Nagle, arm keepalive
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if s.socksNoAuth {
@@ -935,6 +1176,7 @@ func (s *Server) handleSOCKS5Operator(conn net.Conn) {
 			return
 		}
 	} else if err := socks5Authenticate(conn, s.secret); err != nil {
+		s.metrics.SOCKSAuthFails.Add(1)
 		s.logger.Printf("socks5 auth failed %s: %v", conn.RemoteAddr(), err)
 		return
 	}
@@ -994,7 +1236,9 @@ func (s *Server) waitReverseOpen(cid string, rc *reverseConn) byte {
 func (s *Server) reverseEnqueueOpen(target string, op net.Conn) (string, *reverseConn, error) {
 	s.reverse.mu.Lock()
 	defer s.reverse.mu.Unlock()
-	if len(s.reverse.conns) >= s.reverse.maxConns {
+	// conns also holds one compact-wire slot alias per bound tunnel; count
+	// real tunnels only for the capacity gate.
+	if len(s.reverse.conns)-s.reverse.slotLive >= s.reverse.maxConns {
 		return "", nil, errors.New("server at capacity")
 	}
 	cid, err := gproxy.NewCID()
@@ -1014,16 +1258,18 @@ func (s *Server) reverseEnqueueOpen(target string, op net.Conn) (string, *revers
 		operator:   op,
 		aead:       aead,
 		sessionKey: protocol.DeriveSessionKey(s.secret, cid),
-		compressor: compressor,
 		expires:    time.Now().Add(reverseTTL),
 		openReady:  make(chan struct{}),
 		openStatus: 0x01, // general failure until an agent proves otherwise
 		outbound:   make(map[uint64]outboundProxyResponse),
+		cid:        cid,
 	}
 	rc.opCond = sync.NewCond(&rc.mu)
+	rc.codec.Store(compressor)
 	s.reverse.conns[cid] = rc
 	s.reverse.pending = append(s.reverse.pending, rc)
 	s.reverse.pendCids[rc] = cid
+	s.metrics.TunnelsOpened.Add(1)
 	return cid, rc, nil
 }
 
@@ -1176,6 +1422,7 @@ func (s *Server) reverseCloseConn(cid string, rc *reverseConn, reason string) {
 	if s.reverse != nil {
 		s.reverse.mu.Lock()
 		cid = s.reverse.removeConnLocked(cid, rc)
+		s.reverse.noteClosedLocked(rc)
 		s.reverse.mu.Unlock()
 	}
 	closedNow := false
@@ -1199,6 +1446,7 @@ func (s *Server) reverseCloseConn(cid string, rc *reverseConn, reason string) {
 	}
 	rc.mu.Unlock()
 	if closedNow {
+		s.metrics.TunnelsClosed.Add(1)
 		s.logger.Printf("reverse close cid=%s (%s)", cid, reason)
 	}
 }
@@ -1219,15 +1467,21 @@ func (r *reverseState) removeConnLocked(cid string, rc *reverseConn) string {
 			cidFound = true
 		}
 	}
-	if !cidFound {
-		for known, c := range r.conns {
-			if c == rc {
-				delete(r.conns, known)
-				if cid == "" || cid == "?" {
-					cid = known
-				}
-				break
-			}
+	// A tunnel can be registered under more than one key at once (the full
+	// cid AND its compact-wire slot alias), and an agent v4/v5 aclose may
+	// address it by the slot. Only sweeping the addressed key used to leave
+	// the dead reverseConn reachable under the OTHER key — from there its
+	// dictDone/dictFP/expires state kept answering as if the tunnel lived,
+	// and a aopen re-run could even hand the dead rc a fresh slot. Sweep
+	// every entry pointing at this rc, not just the addressed one.
+	for known, c := range r.conns {
+		if c != rc {
+			continue
+		}
+		delete(r.conns, known)
+		if !cidFound && (cid == "" || cid == "?") {
+			cid = known
+			cidFound = true
 		}
 	}
 	if known, ok := r.pendCids[rc]; ok {
@@ -1235,6 +1489,15 @@ func (r *reverseState) removeConnLocked(cid string, rc *reverseConn) string {
 			cid = known
 		}
 		delete(r.pendCids, rc)
+	}
+	// Drop the compact-wire slot alias entry too — it maps to the same
+	// reverseConn and must not resolve to a closed tunnel after this call.
+	if rc.slot != "" {
+		if r.conns[rc.slot] == rc {
+			delete(r.conns, rc.slot)
+		}
+		rc.slot = ""
+		r.slotLive--
 	}
 	for i, pending := range r.pending {
 		if pending == rc {
@@ -1251,6 +1514,47 @@ func (r *reverseState) removeConnLocked(cid string, rc *reverseConn) string {
 	return cid
 }
 
+// isWireMarker reports whether an aopen payload's trailing label asks for
+// the compact-wire (v4+) slot alias. v5 peers repeat the request with their
+// own marker; the reply contract is identical.
+func isWireMarker(s string) bool {
+	return s == "v4" || s == "v5"
+}
+
+// connSlotPool is the compact-wire slot space: gproxy.WireSlotLabelLen
+// lowercase hex chars. Slots are only aliases for live tunnels — the pool
+// has to exceed maxConns (tens), 4096 leaves room for rolling reuse.
+const connSlotPool = 1 << (4 * gproxy.WireSlotLabelLen)
+
+// allocSlotLocked registers (or returns the already-registered) compact-wire
+// slot alias for rc. The alias lands in r.conns as a second key mapping to
+// the same reverseConn, so every lookup path works unchanged; removeConnLocked
+// drops it alongside the cid entry. Allocation is sequential and skips busy
+// labels, so no agent-side randomness or collision handling is needed. Must
+// be called with r.mu held. Returns "" when the pool is exhausted — callers
+// keep using the full cid (a graceful no-op downgrade).
+func (r *reverseState) allocSlotLocked(rc *reverseConn) string {
+	if rc.slot != "" {
+		return rc.slot
+	}
+	for i := 0; i < connSlotPool; i++ {
+		n := r.slotSeq
+		r.slotSeq++
+		if r.slotSeq >= connSlotPool {
+			r.slotSeq = 0
+		}
+		slot := fmt.Sprintf("%0*x", gproxy.WireSlotLabelLen, n)
+		if _, busy := r.conns[slot]; busy {
+			continue
+		}
+		r.conns[slot] = rc
+		rc.slot = slot
+		r.slotLive++
+		return slot
+	}
+	return ""
+}
+
 // --- Agent DNS endpoints ---------------------------------------------------
 
 // apoll: agent asks "any new tunnels?".  Modern agents include one unique
@@ -1262,7 +1566,7 @@ func (r *reverseState) removeConnLocked(cid string, rc *reverseConn) string {
 // The agent's source IP is recorded so the server can (1) log a single
 // "agent connected" line per new agent and (2) signal ServeSOCKS5 to bind
 // only after at least one agent is around to handle CONNECT requests.
-func (s *Server) proxyAgentPoll(args []string, now time.Time, client string) []string {
+func (s *Server) proxyAgentPoll(args []string, now time.Time, client string) (response []string) {
 	if !s.allowProxy || s.reverse == nil {
 		return []string{proxyDisabledResponse}
 	}
@@ -1286,10 +1590,36 @@ func (s *Server) proxyAgentPoll(args []string, now time.Time, client string) []s
 		}
 	}
 	if len(payload) == 2 {
-		if toLowerFast(payload[1]) != "v2" {
+		vtag := toLowerFast(payload[1])
+		if vtag != "v2" && vtag != "v3" && vtag != "v4" && vtag != "v5" {
 			return []string{"ERR malformed"}
 		}
 		protocolVersion = 2
+		if vtag == "v3" || vtag == "v4" || vtag == "v5" {
+			// v3 introduced the rewritten EMPTY/OPEN prefixes; v4 (compact
+			// wire) keeps the same framing and only adds the slot alias to
+			// the aopen reply (see aopenReply); v5 adds the adict transport
+			// for per-stream dictionaries (A5) on top of v4.
+			protocolVersion = 3
+			if vtag == "v4" || vtag == "v5" {
+				protocolVersion = 4
+				if vtag == "v5" {
+					protocolVersion = 5
+				}
+			}
+			prefix := "V3 "
+			if vtag == "v4" {
+				prefix = "V4 "
+			}
+			if vtag == "v5" {
+				prefix = "V5 "
+			}
+			defer func() {
+				if len(response) > 0 && (response[0] == "EMPTY" || strings.HasPrefix(response[0], "OPEN ")) {
+					response[0] = prefix + response[0]
+				}
+			}()
+		}
 	}
 
 	for {
@@ -1373,9 +1703,10 @@ func (s *Server) proxyAgentOpen(args []string, now time.Time) []string {
 	if !ok || !protocol.VerifyAuth(s.secret, s.authDomain, "aopen", payload, ts, mac, now) {
 		return []string{proxyAuthFailResponse}
 	}
-	if len(payload) != 3 {
+	if len(payload) != 3 && !(len(payload) == 4 && isWireMarker(toLowerFast(payload[3]))) {
 		return []string{"ERR malformed"}
 	}
+	wireV4 := len(payload) == 4
 	cid := toLowerFast(payload[0])
 	pollID := toLowerFast(payload[1])
 	if !gproxy.ValidCID(cid) || !validPollID(pollID) {
@@ -1402,7 +1733,7 @@ func (s *Server) proxyAgentOpen(args []string, now time.Time) []string {
 	if rc.openPollID == pollID && rc.openStatus == status {
 		rc.mu.Unlock()
 		s.reverse.mu.Unlock()
-		return []string{"OK"}
+		return s.aopenReply(wireV4, rc)
 	}
 	if !rc.leaseModern || rc.leaseID != pollID || !now.Before(rc.leaseExpires) {
 		rc.mu.Unlock()
@@ -1434,8 +1765,27 @@ func (s *Server) proxyAgentOpen(args []string, now time.Time) []string {
 	rc.signalOpen(status)
 	if status != 0x00 {
 		s.reverseCloseConn(cid, rc, "agent target dial failed")
+		return []string{"OK"}
 	}
-	return []string{"OK"}
+	return s.aopenReply(wireV4, rc)
+}
+
+// aopenReply builds the aopen reply, appending the tunnel's compact-wire
+// (v4) slot alias when the agent asked for one (4th payload label "v4").
+// Allocation is idempotent, so a aopen retransmit gets the same slot back;
+// when the slot pool is exhausted the reply is plain "OK" and the agent
+// keeps addressing the tunnel by its full cid — a graceful no-op.
+func (s *Server) aopenReply(wireV4 bool, rc *reverseConn) []string {
+	if !wireV4 || rc == nil {
+		return []string{"OK"}
+	}
+	s.reverse.mu.Lock()
+	slot := s.reverse.allocSlotLocked(rc)
+	s.reverse.mu.Unlock()
+	if slot == "" {
+		return []string{"OK"}
+	}
+	return []string{"OK " + slot}
 }
 
 // astatus resolves an ambiguous aopen timeout without mutating tunnel state.
@@ -1473,6 +1823,35 @@ func (s *Server) proxyAgentStatus(args []string, now time.Time) []string {
 	return []string{state}
 }
 
+// pickReadPackLocked (A4c) sizes one downlink chunk: maxRead is the
+// seal-input cap of one response (encoded bytes, flag byte included — the
+// same budget semantics as the agent's pickWriteChunkLen), and the
+// PLAINTEXT taken grows past the historical maxRead-1 baseline whenever the
+// codec can squeeze the difference — the exact mirror of the uplink
+// packing, so both directions fill the wire instead of leaving budget
+// unused. Probes run against a peek of the drain buffer (race-free:
+// producers need rc.mu too), growth is capped at 4x so a pathological
+// ratio cannot pin rc.mu on a huge Encode, and the fitted ratio is cached
+// on the conn to bootstrap the next chunk. Must be called with rc.mu held;
+// returns how many plaintext bytes to consume.
+func (rc *reverseConn) pickReadPackLocked(maxRead int) int {
+	// Raw pass-through falls back to maxRead-1 plaintext (1 flag byte),
+	// byte-for-byte the pre-A4c take.
+	peek := rc.opToAgent.Bytes()
+	if growth := 4 * (maxRead - 1); len(peek) > growth {
+		peek = peek[:growth]
+	}
+	take, hint := gproxy.PickWriteChunkLen(rc.codec.Load(), peek, maxRead, rc.readRatioHint)
+	rc.readRatioHint = hint
+	if take < 1 {
+		take = 1
+	}
+	if take > rc.opToAgent.Len() {
+		take = rc.opToAgent.Len()
+	}
+	return take
+}
+
 // aread: agent fetches operator-to-target bytes for cid. Returns
 // "DATA <seq>" + base64 ciphertext chunks, or "EMPTY", or "CLOSED".
 //
@@ -1487,7 +1866,7 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 		return []string{"ERR malformed"}
 	}
 	cid := toLowerFast(args[0])
-	if !gproxy.ValidCID(cid) {
+	if !gproxy.ValidTunnelLabel(cid) {
 		return []string{"ERR bad cid"}
 	}
 	nonce, err := strconv.ParseUint(args[1], 16, 64)
@@ -1497,7 +1876,7 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 	smac := args[len(args)-1]
 	maxRead := gproxy.MaxReadBytes
 	if len(args) == 4 {
-		if args[2] != gproxy.AxchgTCPMarker && args[2] != "tcp" {
+		if !strings.EqualFold(args[2], gproxy.AxchgTCPMarker) && !strings.EqualFold(args[2], "tcp") {
 			return []string{"ERR malformed"}
 		}
 		maxRead = gproxy.MaxReadBytesTCP
@@ -1547,6 +1926,9 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 	}
 	duplicateNonce := !rc.acceptNonce(nonce)
 	rc.mu.Unlock()
+	if duplicateNonce {
+		s.metrics.NonceReplays.Add(1)
+	}
 
 	// A duplicate nonce whose cache entry was already evicted re-answers
 	// idempotently instead of a false replay rejection (audit F-4): aread
@@ -1586,13 +1968,12 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 		rc.finishResponseSegments(nonce, out[0], nil, now)
 		return out
 	}
-	// Reserve one byte of plaintext budget for the compressor flag byte
-	// (see internal/proxy/compress.go). Without this, an incompressible
-	// chunk would tip the on-wire size over maxRead.
-	take := rc.opToAgent.Len()
-	if take > maxRead-1 {
-		take = maxRead - 1
-	}
+	// A4c (downlink packing): the fixed historical cap spent the whole TXT
+	// budget on raw-shaped plaintext; the packer instead grows the read
+	// past maxRead-1 whenever the codec can squeeze it (factor 4 ceiling),
+	// so the SEALED payload still fits the response budget exactly as
+	// before while each round carries compression-ratio-times the bytes.
+	take := rc.pickReadPackLocked(maxRead)
 	rawBuf := gproxy.GetBuf(take)
 	// defer rather than eager release so a panic in compressor.Encode or
 	// SealChunkTo does not leak the pooled buffer.
@@ -1612,7 +1993,7 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 		rc.mu.Unlock()
 	}()
 
-	plaintext := rc.compressor.Encode(*rawBuf)
+	plaintext := rc.codec.Load().Encode(*rawBuf)
 	// Seal into a pooled dst buffer; base64.EncodeToString below allocates
 	// its own string, so b64 does not reference the pool buffer once
 	// EncodeToString returns; the defer releases the scratch on all paths.
@@ -1624,6 +2005,175 @@ func (s *Server) proxyAgentRead(args []string, now time.Time) []string {
 	out = append(out, codec.ChunkString(b64, codec.TXTChunkSize)...)
 	rc.finishResponseSegments(nonce, out[0], out[1:], now)
 	return out
+}
+
+// adict (A5): agent ships a slice of its per-stream raw-content dictionary.
+//
+// Wire:
+//
+//	cid|slot . nonce . total . offset . fp . frag1 . frag2 ... . smac . adict . domain
+//
+// Fragments are AEAD-sealed (DirClientToServer, nonce is the seal counter)
+// and carry an explicit byte offset, so retransmits are byte-idempotent and
+// out-of-order arrival just fills the coverage map. The fp label (8 hex, see
+// gproxy.AdictFPLabel) is the ship's ownership key: the first fragment SETS
+// the expected fingerprint and any later fragment disagreeing with it is a
+// foreign dictionary (e.g. late fragments of a stream whose wire slot got
+// recycled) — it is rejected before a single byte lands, so fragments of two
+// dictionaries can never mix into one reassembly buffer even on
+// non-overlapping offsets.
+//
+// Replies: "OK" while reassembly is incomplete; "DONE <fp>" once the codec
+// is INSTALLED (also to late duplicates) — the agent arms 0x03 emission only
+// on this and only after matching fingerprints; "GONE" when the tunnel is
+// unknown (the old ambiguous "OK" here let the agent arm against a decoder
+// that never installed anything); "ERR dict" on policy (foreign fragment,
+// fingerprint disagreement at install). Unknown tunnels answer GONE — the
+// same teardown race as aclose, the agent's retry policy treats any non-OK
+// as abort-and-keep-shared-codec, which is always safe.
+func (s *Server) proxyAgentDict(args []string, now time.Time) []string {
+	if !s.allowProxy || s.reverse == nil {
+		return []string{proxyDisabledResponse}
+	}
+	if len(args) < 7 {
+		return []string{"ERR malformed"}
+	}
+	cid := toLowerFast(args[0])
+	if !gproxy.ValidTunnelLabel(cid) {
+		return []string{"ERR bad cid"}
+	}
+	nonce, err := strconv.ParseUint(args[1], 16, 64)
+	if err != nil {
+		return []string{"ERR bad nonce"}
+	}
+	total, err := strconv.ParseUint(args[2], 16, 32)
+	if err != nil || total == 0 || total > gproxy.StreamDictMaxBytes {
+		return []string{"ERR bad total"}
+	}
+	offset, err := strconv.ParseUint(args[3], 16, 32)
+	if err != nil || offset >= total {
+		return []string{"ERR bad offset"}
+	}
+	fpVal, err := strconv.ParseUint(args[4], 16, 32)
+	if err != nil {
+		return []string{"ERR bad fp"}
+	}
+	fp := uint32(fpVal)
+	dataLabels := args[5 : len(args)-1]
+	smac := args[len(args)-1]
+
+	s.reverse.mu.Lock()
+	rc, ok := s.reverse.conns[cid]
+	s.reverse.mu.Unlock()
+	if !ok {
+		return []string{"GONE"}
+	}
+	if !protocol.VerifySessionMAC(rc.sessionKey, "adict", nonce, smac) {
+		return []string{proxyAuthFailResponse}
+	}
+
+	encoded := strings.Join(dataLabels, "")
+	ciphertext, err := dnshelpers.B32DecodeAny(encoded)
+	if err != nil {
+		return []string{"ERR " + err.Error()}
+	}
+	ptBufPtr := gproxy.GetBuf(len(ciphertext))
+	plaintext, err := gproxy.OpenChunkTo((*ptBufPtr)[:0], rc.aead, gproxy.DirClientToServer, nonce, ciphertext)
+	if err != nil {
+		gproxy.PutBuf(ptBufPtr)
+		return []string{"ERR open"}
+	}
+	// The pooled buffer is returned to the pool ONLY after the verified
+	// bytes have left it. plaintext IMMUTABLY aliases ptBufPtr's backing
+	// array (aead.Open(dst[:0])), while dictBuf keeps those bytes alive for
+	// the whole (possibly many-query) ship — so an early PutBuf would let
+	// any concurrent handler's GetBuf paint over the dictionary being
+	// assembled. That is a SILENT corruption: coverage map claims the
+	// range, no byte-overbyte conflict fires (the foreign bytes land in a
+	// pooled buffer, not via reassembly), AEAD verified at insert time (but
+	// verified BEFORE the scribble) — yet the installed dictionary ends up
+	// being a hardware-store of someone else's ciphertext. This aliasing is
+	// exactly the root wave6's "assembled fp != announced fp" hybrids kept
+	// pointing at. Clone unconditionally: 64-256B per fragment against the
+	// cost of a poisoned stream.
+	fragBytes := bytes.Clone(plaintext)
+	gproxy.PutBuf(ptBufPtr)
+	if offset+uint64(len(fragBytes)) > total {
+		return []string{"ERR bad offset"}
+	}
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.dictDone {
+		rc.expires = now.Add(reverseTTL)
+		if fp != 0 && fp != rc.dictFP {
+			s.logger.Printf("adict dict conflict cid=%s off=%d: foreign duplicate after install (fp=%08x want=%08x)", cid, offset, fp, rc.dictFP)
+			return []string{"ERR dict"}
+		}
+		return []string{fmt.Sprintf("DONE %08x", rc.dictFP)}
+	}
+	// Ownership key: the first fragment to land SETS the expected
+	// fingerprint; anything disagreeing is a fragment of another
+	// dictionary (recycled wire slot, confused retransmit) and must never
+	// contribute bytes — this catches the mixing even when the foreign
+	// fragments land on UNCOVERED offsets (no byte-overwrite would occur).
+	if rc.dictTargetFP == 0 {
+		rc.dictTargetFP = fp
+	} else if fp != 0 && fp != rc.dictTargetFP {
+		s.logger.Printf("adict dict conflict cid=%s off=%d: foreign fragment (fp=%08x want=%08x have=%d) — ship rejected", cid, offset, fp, rc.dictTargetFP, rc.dictHave)
+		return []string{"ERR dict"}
+	}
+	if rc.dictBuf == nil {
+		rc.dictBuf = make([]byte, total)
+		rc.dictCover = make([]byte, total)
+	}
+	if len(rc.dictBuf) != int(total) {
+		return []string{"ERR bad total"}
+	}
+	newly, conflict := gproxy.DictReassembleInsert(rc.dictBuf, rc.dictCover, int(offset), fragBytes)
+	if conflict {
+		// Two different dictionaries landed in one reassembly buffer —
+		// the agent is shipping content this buffer must not absorb. Abort
+		// loudly ("ERR dict" is a policy answer: the agent drops the whole
+		// ship and keeps the shared codec) instead of trusting a hybrid
+		// dictionary that decodes into silently wrong bytes upstream.
+		s.logger.Printf("adict dict conflict cid=%s total=%d off=%d have=%d len=%d", cid, total, offset, rc.dictHave, len(fragBytes))
+		return []string{"ERR dict"}
+	}
+	rc.dictHave += newly
+	if rc.dictHave == len(rc.dictBuf) {
+		built := gproxy.StreamDictFingerprint(rc.dictBuf)
+		builtFP := uint32(built)
+		if rc.dictTargetFP != 0 && builtFP != rc.dictTargetFP {
+			// The assembled bytes fingerprint differently than every
+			// fragment announced: a mix slipped through the per-fragment
+			// key (or corrupted fragments). Refuse to install: never hand
+			// a hybrid dictionary to the codec.
+			s.logger.Printf("adict dict conflict cid=%s: assembled fp=%08x != announced fp=%08x — install refused", cid, builtFP, rc.dictTargetFP)
+			return []string{"ERR dict"}
+		}
+		codec, cerr := gproxy.NewCompressorWithDict(append([]byte(nil), rc.dictBuf...))
+		if cerr != nil {
+			return []string{"ERR dict"}
+		}
+		s.logger.Printf("adict dict installed cid=%s len=%d fp=%016x", cid, len(rc.dictBuf), built)
+		// The agent built this dictionary itself, so it can decode 0x03 the
+		// moment we can emit it: open stream-frame emission immediately
+		// (subject to the process-wide dictMode gate) and swap the codec.
+		codec.SetStreamEmission(true)
+		rc.codec.Store(codec)
+		rc.dictDone = true
+		rc.dictFP = builtFP
+		rc.dictBuf = nil
+		rc.dictCover = nil
+		rc.expires = now.Add(reverseTTL)
+		// The install ACK is fingerprinted ("DONE") and comes strictly
+		// after the codec swap — the agent arms 0x03 on this and nothing
+		// else, so a frame can never outrun the decoder that must read it.
+		return []string{fmt.Sprintf("DONE %08x", builtFP)}
+	}
+	rc.expires = now.Add(reverseTTL)
+	return []string{"OK"}
 }
 
 // awrite: agent posts target-to-operator bytes. Server decrypts and writes
@@ -1644,7 +2194,7 @@ func (s *Server) proxyAgentWrite(args []string, now time.Time) []string {
 		return []string{"ERR malformed"}
 	}
 	cid := toLowerFast(args[0])
-	if !gproxy.ValidCID(cid) {
+	if !gproxy.ValidTunnelLabel(cid) {
 		return []string{"ERR bad cid"}
 	}
 	seq, err := strconv.ParseUint(args[1], 16, 64)
@@ -1677,6 +2227,10 @@ func (s *Server) proxyAgentWrite(args []string, now time.Time) []string {
 		rc.mu.Unlock()
 		return []string{"OK"}
 	}
+	if rc.agentEOF {
+		rc.mu.Unlock()
+		return []string{"ERR closed"}
+	}
 	if seq > rc.seqAgentIn+awriteWindow {
 		rc.mu.Unlock()
 		return []string{"ERR seq"}
@@ -1697,10 +2251,16 @@ func (s *Server) proxyAgentWrite(args []string, now time.Time) []string {
 	plaintext, err := gproxy.OpenChunkTo((*ptBufPtr)[:0], rc.aead, gproxy.DirClientToServer, seq, ciphertext)
 	defer gproxy.PutBuf(ptBufPtr)
 	if err != nil {
+		s.logger.Printf("awrite open failed seq=%d ct-len=%d: %v", seq, len(ciphertext), err)
 		return []string{"ERR open"}
 	}
-	decompressed, err := rc.compressor.Decode(plaintext)
+	decompressed, err := rc.codec.Load().Decode(plaintext)
 	if err != nil {
+		flag := byte(0)
+		if len(plaintext) > 0 {
+			flag = plaintext[0]
+		}
+		s.logger.Printf("awrite decompress failed seq=%d flag=%#x pt-len=%d: %v", seq, flag, len(plaintext), err)
 		return []string{"ERR decompress"}
 	}
 
@@ -1709,6 +2269,10 @@ func (s *Server) proxyAgentWrite(args []string, now time.Time) []string {
 		rc.expires = now.Add(reverseTTL)
 		rc.mu.Unlock()
 		return []string{"OK"}
+	}
+	if rc.agentEOF {
+		rc.mu.Unlock()
+		return []string{"ERR closed"}
 	}
 	if rc.oooWrite == nil {
 		rc.oooWrite = make(map[uint64][]byte)
@@ -1721,11 +2285,13 @@ func (s *Server) proxyAgentWrite(args []string, now time.Time) []string {
 		}
 		// Acquire writeMu before releasing rc.mu so the writev order
 		// matches the drain order (rc.mu → writeMu hierarchy).
+		s.tracef("drain commit len=%d applied=%d", len(batch), rc.seqAgentIn)
 		rc.writeMu.Lock()
 		rc.mu.Unlock()
 		err := rc.commitOperatorWrite(batch)
 		rc.writeMu.Unlock()
 		if err != nil {
+			s.metrics.OperatorWriteFails.Add(1)
 			s.reverseCloseConn(cid, rc, "operator write: "+err.Error())
 			return []string{"ERR write"}
 		}
@@ -1753,7 +2319,7 @@ func (s *Server) proxyAgentClose(args []string, now time.Time) []string {
 		return []string{"ERR malformed"}
 	}
 	cid := toLowerFast(args[0])
-	if !gproxy.ValidCID(cid) {
+	if !gproxy.ValidTunnelLabel(cid) {
 		return []string{"ERR bad cid"}
 	}
 	nonce, err := strconv.ParseUint(args[1], 16, 64)
@@ -1800,7 +2366,7 @@ func (s *Server) proxyAgentClose(args []string, now time.Time) []string {
 // MAC is computed over (axchg, read_nonce) — write_seq is implicitly bound
 // via the awrite-seq replay tracking (rc.seqAgentIn), so a single nonce
 // guards just the aread component.
-func (s *Server) proxyAgentExchange(args []string, now time.Time) []string {
+func (s *Server) proxyAgentExchangeFull(args []string, now time.Time, maxRead int, extra [][]byte) []string {
 	if !s.allowProxy || s.reverse == nil {
 		return []string{proxyDisabledResponse}
 	}
@@ -1808,7 +2374,7 @@ func (s *Server) proxyAgentExchange(args []string, now time.Time) []string {
 		return []string{"ERR malformed"}
 	}
 	cid := toLowerFast(args[0])
-	if !gproxy.ValidCID(cid) {
+	if !gproxy.ValidTunnelLabel(cid) {
 		return []string{"ERR bad cid"}
 	}
 	writeSeq, err := strconv.ParseUint(args[1], 16, 64)
@@ -1823,17 +2389,16 @@ func (s *Server) proxyAgentExchange(args []string, now time.Time) []string {
 	// Optional read ACK and TCP hint live immediately before the nonce/smac
 	// trailer.  They contain '-' and therefore cannot collide with base32
 	// ciphertext labels.
-	maxRead := gproxy.MaxReadBytes
 	chunksEnd := len(args) - 2
 	var readAck uint64
-	if chunksEnd > 0 && strings.HasPrefix(args[chunksEnd-1], "a-") {
-		readAck, err = strconv.ParseUint(strings.TrimPrefix(args[chunksEnd-1], "a-"), 16, 64)
+	if chunksEnd > 0 && strings.HasPrefix(toLowerFast(args[chunksEnd-1]), "a-") {
+		readAck, err = strconv.ParseUint(args[chunksEnd-1][2:], 16, 64)
 		if err != nil {
 			return []string{"ERR bad ack"}
 		}
 		chunksEnd--
 	}
-	if chunksEnd > 0 && args[chunksEnd-1] == gproxy.AxchgTCPMarker {
+	if chunksEnd > 0 && strings.EqualFold(args[chunksEnd-1], gproxy.AxchgTCPMarker) {
 		maxRead = gproxy.MaxReadBytesTCP
 		chunksEnd--
 	}
@@ -1851,6 +2416,9 @@ func (s *Server) proxyAgentExchange(args []string, now time.Time) []string {
 
 	rc.mu.Lock()
 	cached, wait, owner := rc.beginResponse(readNonce, now)
+	if writeSeq > 0 {
+		s.tracef("axchg write req nonce=%d wseq=%d labels=%d extra=%d cached=%v wait=%v owner=%v", readNonce, writeSeq, len(dataLabels), len(extra), cached != nil, wait != nil, owner)
+	}
 	if cached != nil {
 		rc.mu.Unlock()
 		return cached
@@ -1878,23 +2446,27 @@ func (s *Server) proxyAgentExchange(args []string, now time.Time) []string {
 		return []string{proxyAuthFailResponse}
 	}
 	duplicateNonce := !rc.acceptNonce(readNonce)
-	rc.applyReadAck(readAck)
+	if writeSeq > 0 {
+		s.tracef("axchg write apply nonce=%d wseq=%d dup=%v", readNonce, writeSeq, duplicateNonce)
+	}
+	rc.applyReadAck(readAck, now)
 	rc.mu.Unlock()
+	if duplicateNonce {
+		s.metrics.NonceReplays.Add(1)
+	}
 
 	// --- Write phase (if any) ------------------------------------------------
-	writeStatus := "ACK " + strconv.FormatUint(writeSeq, 16)
-	if writeSeq > 0 {
-		if len(dataLabels) == 0 {
-			out := []string{"ERR malformed"}
-			rc.finishResponse(readNonce, out, now)
-			return out
-		}
-		writeStatus = s.applyAxchgWrite(rc, writeSeq, dataLabels, now)
-		if strings.HasPrefix(writeStatus, "ERR") {
-			out := []string{writeStatus}
-			rc.finishResponse(readNonce, out, now)
-			return out
-		}
+	// A write speaks ONE presentation (C1): base32 ciphertext labels in the
+	// QNAME (classic), or no labels at all with the framed chunk bundle in
+	// the query's ADDITIONAL TXT record covering sequence numbers
+	// (writeSeq-len+1)..writeSeq. Neither means an unanswerable write —
+	// "ERR malformed", which is also what an older peer answers a bundled
+	// query with; the agent reads it as the silent-fallback signal and
+	// re-sends the SAME sealed chunks in classic presentation.
+	writeStatus, writeFail := s.applyAxchgWritePhase(rc, writeSeq, dataLabels, extra, now)
+	if writeFail != nil {
+		rc.finishResponse(readNonce, writeFail, now)
+		return writeFail
 	}
 
 	// A compact response-cache entry may have been evicted before a delayed
@@ -1927,23 +2499,52 @@ func (s *Server) proxyAgentExchange(args []string, now time.Time) []string {
 // applyAxchgWrite folds the awrite seq/data path into a single call so axchg
 // doesn't duplicate proxyAgentWrite. Returns the per-protocol status string
 // ("ACK <seq>", "ERR ...") to put on the first response line.
-func (s *Server) applyAxchgWrite(rc *reverseConn, seq uint64, dataLabels []string, now time.Time) string {
-	rc.mu.Lock()
-	if rc.agentClosed {
-		rc.mu.Unlock()
-		return "ERR closed"
+// applyAxchgWritePhase runs the awrite half of an axchg round. A write speaks
+// ONE presentation (C1): base32 ciphertext labels in the QNAME (classic), or
+// no labels at all with the framed chunk bundle in the query's ADDITIONAL TXT
+// record covering sequence numbers (writeSeq-len+1)..writeSeq. Neither means
+// an unanswerable write — "ERR malformed", which is also what an older peer
+// answers a bundled query with; the agent reads it as the silent-fallback
+// signal and re-sends the SAME sealed chunks in classic presentation.
+//
+// Returns the write status line ("ACK <writeSeq>") on success, or a non-nil
+// answer to send instead on refusal ("ERR <x>", with the "SYNC <applied>"
+// resync hint appended where relevant). Callers that ACK a write MUST run
+// this phase first: echoing the agent's declared sequence without applying
+// the chunks strands the byte stream (the "r-" fragment-retry bug).
+func (s *Server) applyAxchgWritePhase(rc *reverseConn, writeSeq uint64, dataLabels []string, extra [][]byte, now time.Time) (string, []string) {
+	writeStatus := "ACK " + strconv.FormatUint(writeSeq, 16)
+	if writeSeq == 0 {
+		return writeStatus, nil
 	}
-	if seq <= rc.seqAgentIn {
-		rc.expires = now.Add(reverseTTL)
-		rc.mu.Unlock()
-		return "ACK " + strconv.FormatUint(seq, 16)
+	switch {
+	case len(dataLabels) > 0 && len(extra) > 0:
+		return "", []string{"ERR malformed"}
+	case len(dataLabels) > 0:
+		writeStatus = s.applyAxchgWrite(rc, writeSeq, dataLabels, now)
+	case len(extra) > 0:
+		ctChunks, ferr := gproxy.DecodeExtraUplinkFrames(extra)
+		if ferr != nil || uint64(len(ctChunks)) > writeSeq {
+			return "", []string{"ERR malformed"}
+		}
+		base := writeSeq - uint64(len(ctChunks)) + 1
+		s.tracef("bundle writeSeq=%d frames=%d base=%d", writeSeq, len(ctChunks), base)
+		for i, ct := range ctChunks {
+			if st := s.applyAxchgWriteCT(rc, base+uint64(i), ct, now); strings.HasPrefix(st, "ERR") {
+				s.tracef("bundle chunk ERR seq=%d st=%s", base+uint64(i), st)
+				return "", attachSeqResync(rc, []string{st}, st)
+			}
+		}
+	default:
+		return "", []string{"ERR malformed"}
 	}
-	if seq > rc.seqAgentIn+awriteWindow {
-		rc.mu.Unlock()
-		return "ERR seq"
+	if strings.HasPrefix(writeStatus, "ERR") {
+		return "", attachSeqResync(rc, []string{writeStatus}, writeStatus)
 	}
-	rc.mu.Unlock()
+	return writeStatus, nil
+}
 
+func (s *Server) applyAxchgWrite(rc *reverseConn, seq uint64, dataLabels []string, now time.Time) string {
 	// Agents send lowercase base32; some resolvers upper-case DNS labels
 	// in transit. B32DecodeAny picks the right decoder without an extra
 	// strings.ToUpper allocation on the hot chunk-write path.
@@ -1952,29 +2553,127 @@ func (s *Server) applyAxchgWrite(rc *reverseConn, seq uint64, dataLabels []strin
 	if err != nil {
 		return "ERR " + err.Error()
 	}
+	return s.applyAxchgWriteCT(rc, seq, ciphertext, now)
+}
+
+// applyAxchgWriteCT is the write path for ONE already-decoded chunk: the
+// classic label presentation and the C1 ADDITIONAL bundle both land here.
+// The sequence number is the idempotence key — one seq carries exactly one
+// ciphertext forever (the agent seals each chunk once), so retransmitted and
+// replayed runs fast-path below without re-applying, and the anti-replay
+// bookkeeping (rc.seqAgentIn) stays a simple monotone counter.
+// tracef emits heavy per-chunk write-path tracing only when the test harness
+// asks for it (GDNS2TCP_TEST_SRVLOG). Per-chunk lines at bulk rates flood the
+// journal — the operational lesson behind the "36k log lines" incident — so
+// production runs stay quiet by default.
+func (s *Server) tracef(format string, args ...any) {
+	if os.Getenv("GDNS2TCP_TEST_SRVLOG") != "" {
+		s.logger.Printf(format, args...)
+	}
+}
+
+// refusedSeqLog bounds the "axchgWrite refused ... drill-down" line: a stuck
+// applied sequence can refuse thousands of chunks per minute and an
+// unconditional log per refused chunk feeds the system journal faster than it
+// drains. The first refusals and then every 256th keep the event visible
+// without the flood.
+var refusedSeqLogged atomic.Int64
+
+func (s *Server) logRefusedWrite(seq, applied, ooo uint64, ctLen int) {
+	n := refusedSeqLogged.Add(1)
+	if n <= 16 || n%256 == 0 {
+		s.logger.Printf("axchgWrite refused seq=%d applied=%d ooo=%d window=%d ct-len=%d (refusal #%d)", seq, applied, ooo, awriteWindow, ctLen, n)
+	}
+}
+
+// appliedAxchgSeq reads the write path's confirmed contiguous sequence — the
+// "how far the stream really is" answer the "ERR seq" refusal carries back to
+// the agent (segment 2 of the answer as "SYNC <hex>") so the agent can resync
+// its job cursors to acknowledged state instead of blindly retrying into the
+// same wall.
+func (rc *reverseConn) appliedAxchgSeq() uint64 {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.seqAgentIn
+}
+
+// attachSeqResync adds the resync hint segment to an "ERR seq" write answer.
+// Old agents only read the first line ("ERR seq") and ignore the trailing
+// segments, so the hint is invisible to them; new agents use it to move their
+// job cursors to the server's confirmed state.
+func attachSeqResync(rc *reverseConn, out []string, st string) []string {
+	if st == "ERR seq" {
+		return append(out, "SYNC "+strconv.FormatUint(rc.appliedAxchgSeq(), 16))
+	}
+	return out
+}
+
+func (s *Server) applyAxchgWriteCT(rc *reverseConn, seq uint64, ciphertext []byte, now time.Time) string {
+	rc.mu.Lock()
+	if rc.agentClosed {
+		rc.mu.Unlock()
+		return "ERR closed"
+	}
+	if seq <= rc.seqAgentIn {
+		s.tracef("chunk %d -> FAST1 applied=%d ooo=%d", seq, rc.seqAgentIn, len(rc.oooWrite))
+		rc.expires = now.Add(reverseTTL)
+		rc.mu.Unlock()
+		return "ACK " + strconv.FormatUint(seq, 16)
+	}
+	if rc.agentEOF {
+		rc.mu.Unlock()
+		return "ERR closed"
+	}
+	if seq > rc.seqAgentIn+awriteWindow {
+		// A refused write is a stream-integrity event worth drilling into
+		// when a transfer wedges; rate-limited because a stuck applied
+		// sequence refuses in storms (see logRefusedWrite). A modern agent
+		// re-sends this sequence after the resync hint, so the refusal is
+		// recovery traffic, not a strand.
+		s.logRefusedWrite(seq, rc.seqAgentIn, uint64(len(rc.oooWrite)), len(ciphertext))
+		rc.mu.Unlock()
+		return "ERR seq"
+	}
+	rc.mu.Unlock()
+
 	// Open into a pooled dst; compressor.Decode below returns a fresh
 	// slice so we can release the plaintext scratch after Decode reads it.
 	ptBufPtr := gproxy.GetBuf(len(ciphertext))
 	plaintext, err := gproxy.OpenChunkTo((*ptBufPtr)[:0], rc.aead, gproxy.DirClientToServer, seq, ciphertext)
 	defer gproxy.PutBuf(ptBufPtr)
 	if err != nil {
+		s.logger.Printf("axchgWrite open failed seq=%d ct-len=%d: %v", seq, len(ciphertext), err)
 		return "ERR open"
 	}
-	decompressed, err := rc.compressor.Decode(plaintext)
+	decompressed, err := rc.codec.Load().Decode(plaintext)
 	if err != nil {
+		flag := byte(0)
+		if len(plaintext) > 0 {
+			flag = plaintext[0]
+		}
+		s.logger.Printf("axchgWrite decompress failed seq=%d flag=%#x pt-len=%d: %v", seq, flag, len(plaintext), err)
 		return "ERR decompress"
 	}
 
 	rc.mu.Lock()
 	if seq <= rc.seqAgentIn {
+		s.tracef("chunk %d -> FAST2 applied=%d ooo=%d", seq, rc.seqAgentIn, len(rc.oooWrite))
 		rc.expires = now.Add(reverseTTL)
 		rc.mu.Unlock()
 		return "ACK " + strconv.FormatUint(seq, 16)
 	}
+	if rc.agentEOF {
+		rc.mu.Unlock()
+		return "ERR closed"
+	}
 	if rc.oooWrite == nil {
 		rc.oooWrite = make(map[uint64][]byte)
 	}
+	if _, dup := rc.oooWrite[seq]; dup {
+		s.tracef("chunk %d -> OVERWRITE in ooo (applied=%d)", seq, rc.seqAgentIn)
+	}
 	rc.oooWrite[seq] = decompressed
+	s.tracef("chunk %d -> STORED applied=%d ooo=%d", seq, rc.seqAgentIn, len(rc.oooWrite))
 	for {
 		batch := rc.drainContiguousWritesLocked(drainBatchSize)
 		if len(batch) == 0 {
@@ -1982,11 +2681,13 @@ func (s *Server) applyAxchgWrite(rc *reverseConn, seq uint64, dataLabels []strin
 		}
 		// Acquire writeMu before releasing rc.mu so the writev order
 		// matches the drain order (rc.mu → writeMu hierarchy).
+		s.tracef("drain commit len=%d applied=%d", len(batch), rc.seqAgentIn)
 		rc.writeMu.Lock()
 		rc.mu.Unlock()
 		err := rc.commitOperatorWrite(batch)
 		rc.writeMu.Unlock()
 		if err != nil {
+			s.metrics.OperatorWriteFails.Add(1)
 			cidLookup := s.cidForReverseConn(rc)
 			s.reverseCloseConn(cidLookup, rc, "operator write: "+err.Error())
 			return "ERR write"
@@ -2040,7 +2741,13 @@ func (s *Server) collectAxchgRead(rc *reverseConn, maxRead int, now time.Time, a
 
 	rc.mu.Lock()
 	if len(rc.outbound)+rc.outboundInFlight >= maxOutboundUnacked {
-		if data := rc.oldestOutboundLocked(); data != nil {
+		// Window exhausted: hold new data back (EMPTY) instead of draining
+		// more the conn cannot retain. The previous behaviour re-sent the
+		// oldest retained chunk here on every poll — a duplicate pull of
+		// data the agent already had whenever its ACK was merely in flight
+		// (O3). A retained chunk is only re-sent once its retransmit timer
+		// marks it as plausibly lost.
+		if data := rc.retransmitReadyOldestLocked(now); data != nil {
 			rc.axchgHadData = true
 			rc.expires = now.Add(reverseTTL)
 			rc.mu.Unlock()
@@ -2062,7 +2769,13 @@ func (s *Server) collectAxchgRead(rc *reverseConn, maxRead int, now time.Time, a
 		// truncated at seq N, K chunks lost" → silent target data loss).
 		// The tunnel-end CLOSED is emitted only once every retained chunk
 		// has been re-delivered and acknowledged.
-		if data := rc.oldestOutboundLocked(); data != nil {
+		//
+		// O3: the re-send is gated by the retransmit timer. While the ACK
+		// is merely in flight (the normal state on a healthy channel —
+		// every poll would otherwise pull a copy) the poll answers EMPTY;
+		// the chunk is only re-sent once it looks genuinely lost, so
+		// duplicate pulls fall to ~0 while the no-gap guarantee stands.
+		if data := rc.retransmitReadyOldestLocked(now); data != nil {
 			rc.axchgHadData = true
 			rc.expires = now.Add(reverseTTL)
 			rc.mu.Unlock()
@@ -2077,10 +2790,9 @@ func (s *Server) collectAxchgRead(rc *reverseConn, maxRead int, now time.Time, a
 		}
 		return []string{"EMPTY"}
 	}
-	take := rc.opToAgent.Len()
-	if take > maxRead-1 {
-		take = maxRead - 1
-	}
+	// A4c: identical downlink packing as collectAgentRead — see
+	// pickReadPackLocked.
+	take := rc.pickReadPackLocked(maxRead)
 	rawBuf := gproxy.GetBuf(take)
 	// See collectAgentRead for the panic-safe defer pattern rationale.
 	defer gproxy.PutBuf(rawBuf)
@@ -2103,7 +2815,7 @@ func (s *Server) collectAxchgRead(rc *reverseConn, maxRead int, now time.Time, a
 		}
 	}()
 
-	plaintext := rc.compressor.Encode(*rawBuf)
+	plaintext := rc.codec.Load().Encode(*rawBuf)
 	// Same pool-friendly seal pattern as collectAgentRead.
 	ctBufPtr2 := gproxy.GetBuf(len(plaintext) + 16)
 	defer gproxy.PutBuf(ctBufPtr2)
@@ -2118,7 +2830,12 @@ func (s *Server) collectAxchgRead(rc *reverseConn, maxRead int, now time.Time, a
 	}
 	rc.outboundInFlight--
 	rc.outboundReservedBytes -= take
-	rc.outbound[seq] = outboundProxyResponse{segments: cloneSegments(out), plainBytes: take}
+	rc.outbound[seq] = outboundProxyResponse{
+		segments:   cloneSegments(out),
+		plainBytes: take,
+		lastSent:   now,
+		sends:      1,
+	}
 	rc.outboundPlainBytes += take
 	rc.axchgHadData = true
 	rc.mu.Unlock()
@@ -2255,6 +2972,16 @@ func (s *Server) proxyCleanupExpired(now time.Time) {
 		}
 	}
 	s.reverse.authFailLogMu.Unlock()
+	// The agent-initiated-open replay guard only needs to outlive the HMAC
+	// replay window (VerifyAuthWindowMinutes); reverseTTL covers it with room
+	// to spare and keeps the map bounded alongside the other diagnostics.
+	s.reverse.mu.Lock()
+	for cid, seen := range s.reverse.closedCids {
+		if now.Sub(seen) > reverseTTL {
+			delete(s.reverse.closedCids, cid)
+		}
+	}
+	s.reverse.mu.Unlock()
 	for _, item := range expiredConns {
 		s.reverseCloseConn(item.cid, item.rc, "idle past "+reverseTTL.String())
 	}

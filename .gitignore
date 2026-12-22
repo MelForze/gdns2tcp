@@ -35,3 +35,41 @@ servers/
 # Session shell artifacts
 nohup.out
 agent.md
+
+# Runtime spools and interrupted transfers (also created by CLI tests)
+.gdns2tcp-cache/
+.gdns2tcp-upload-*
+.gdns2tcp-download-*
+.gdns2tcp-output-*
+.gdns2tcp-protected-*
+.gdns2tcp-compressed-*
+
+# Local audit output; keep reports and reproducible test scripts versioned
+/audit-artifacts/raw/
+*.log
+*.prof
+*.pprof
+*.test.exe
+coverage*.out
+__pycache__/
+*.py[cod]
+.superpowers/
+/docs/superpowers/plans/
+
+# Local virtual machine disks and installation media
+*.img
+*.qcow2
+*.vhd
+*.vhdx
+*.vdi
+*.vmdk
+*.iso
+
+# Local credentials and environment overrides
+/secret
+/vps.secret
+*.secret
+/secrets/
+.env
+.env.*
+!.env.example

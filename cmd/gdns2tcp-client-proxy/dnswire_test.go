@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,27 +16,77 @@ import (
 )
 
 func TestParseTXTSegmentsErrors(t *testing.T) {
-	if _, err := parseTXTSegments([]byte{0x00, 0x01}, 1); err == nil {
+	if _, err := parseTXTSegments([]byte{0x00, 0x01}, 1, "probe.test.example.com"); err == nil {
 		t.Fatal("expected error for too-short response")
 	}
 	mismatchID := make([]byte, 12)
 	mismatchID[0], mismatchID[1] = 0xAB, 0xCD
-	if _, err := parseTXTSegments(mismatchID, 1); err == nil {
+	if _, err := parseTXTSegments(mismatchID, 1, "probe.test.example.com"); err == nil {
 		t.Fatal("expected error for ID mismatch")
 	}
-	// Build a NXDOMAIN response (rcode 3 in low nibble of byte 3).
+	// A query reflected back as its own "response": matching ID and RCODE=0
+	// but QR=0. It must be rejected, not parsed as an empty answer.
+	reflected := make([]byte, 12)
+	reflected[0], reflected[1] = 0x00, 0x01
+	if _, err := parseTXTSegments(reflected, 1, "probe.test.example.com"); err == nil || !strings.Contains(err.Error(), "not a response") {
+		t.Fatalf("expected QR=0 rejection, got %v", err)
+	}
+	// Build a NXDOMAIN response (QR=1, rcode 3 in low nibble of byte 3).
 	bad := make([]byte, 12)
 	bad[0], bad[1] = 0x00, 0x01
+	bad[2] = 0x80
 	bad[3] = 0x03
-	if _, err := parseTXTSegments(bad, 1); err == nil || !strings.Contains(err.Error(), "NXDOMAIN") {
+	if _, err := parseTXTSegments(bad, 1, "probe.test.example.com"); err == nil || !strings.Contains(err.Error(), "NXDOMAIN") {
 		t.Fatalf("expected NXDOMAIN error, got %v", err)
 	}
 	// TC=1 truncation.
 	tc := make([]byte, 12)
 	tc[0], tc[1] = 0x00, 0x01
-	tc[2] = 0x02
-	if _, err := parseTXTSegments(tc, 1); err == nil || !strings.Contains(err.Error(), "truncated") {
+	tc[2] = 0x82
+	if _, err := parseTXTSegments(tc, 1, "probe.test.example.com"); err == nil || !strings.Contains(err.Error(), "truncated") {
 		t.Fatalf("expected TC=1 truncation error, got %v", err)
+	}
+}
+
+// TestParseTXTSegmentsQuestionMatch pins the response-matching hardening on
+// the agent's tunnel transport: an answer is only consumed for the exact
+// question this exchange asked.  A forwarded resolver that jumbles parallel
+// answers otherwise satisfies the 16-bit ID check alone and feeds another
+// exchange's payload bytes into this tunnel's byte stream.
+func TestParseTXTSegmentsQuestionMatch(t *testing.T) {
+	q, err := buildTXTQuery("a.poll.example.test", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nameEnd, err := skipDNSName(q, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := make([]byte, 0, 64)
+	var hdr [12]byte
+	hdr[0], hdr[1] = 0x00, 0x07 // echo ID
+	hdr[2] = 0x80               // QR=1
+	binary.BigEndian.PutUint16(hdr[4:6], 1)
+	binary.BigEndian.PutUint16(hdr[6:8], 1)
+	resp = append(resp, hdr[:]...)
+	resp = append(resp, q[12:nameEnd+4]...) // echo the question
+	resp = append(resp, 0xC0, 0x0C)
+	resp = append(resp, 0x00, 16, 0x00, 1, 0, 0, 0, 0)
+	resp = append(resp, 0x00, 0x03, 2, 'O', 'K') // RDLEN=3, one TXT string "OK"
+
+	if _, err := parseTXTSegments(resp, 7, "a.poll.example.test"); err != nil {
+		t.Fatalf("exact question match: %v", err)
+	}
+	if _, err := parseTXTSegments(resp, 7, "A.POLL.EXAMPLE.TEST."); err != nil {
+		t.Fatalf("case-insensitive question match: %v", err)
+	}
+	if _, err := parseTXTSegments(resp, 7, "b.poll.example.test"); err == nil || !strings.Contains(err.Error(), "question mismatch") {
+		t.Fatalf("want question mismatch error, got %v", err)
+	}
+	// Reflected query (QR=0) with matching ID must not parse as an answer.
+	reflected := append([]byte(nil), q...)
+	if _, err := parseTXTSegments(reflected, 7, "a.poll.example.test"); err == nil || !strings.Contains(err.Error(), "not a response") {
+		t.Fatalf("want QR=0 rejection, got %v", err)
 	}
 }
 
@@ -374,11 +425,12 @@ func TestMaxAxchgWritePlaintextBytes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Worst-case hex widths — same as handleTunnel's startup check.
-			raw := maxAxchgWritePlaintextBytes(tc.domain, tc.tcp, 8, 8)
+			raw := maxAxchgWritePlaintextBytes(tc.domain, tc.tcp, 8, 10, 8)
+			t.Logf("budget %q tcp=%v: %d plaintext bytes/chunk", tc.domain, tc.tcp, raw)
 			if raw < 16 {
 				t.Fatalf("budget %d too small to carry useful plaintext", raw)
 			}
-			got := assembleAxchgQueryLen(tc.domain, tc.tcp, raw)
+			got := assembleAxchgQueryLen(fullCIDLabel, tc.domain, tc.tcp, raw)
 			if got > 253 {
 				t.Fatalf("assembled axchg QNAME %d chars > 253 limit (domain=%q tcp=%v raw=%d)", got, tc.domain, tc.tcp, raw)
 			}
@@ -387,17 +439,45 @@ func TestMaxAxchgWritePlaintextBytes(t *testing.T) {
 
 	// TCP must yield a strictly smaller budget than UDP for the same
 	// domain because the "x-tcp" label adds 6 chars (label + dot).
-	if tcp, udp := maxAxchgWritePlaintextBytes("example.com", true, 8, 8), maxAxchgWritePlaintextBytes("example.com", false, 8, 8); tcp >= udp {
+	if tcp, udp := maxAxchgWritePlaintextBytes("example.com", true, 8, 10, 8), maxAxchgWritePlaintextBytes("example.com", false, 8, 10, 8); tcp >= udp {
 		t.Fatalf("tcp %d should be smaller than udp %d (tcp label costs 6 chars)", tcp, udp)
 	}
 
 	// Dynamic budget reclaims overhead when seq/nonce are small (typical
 	// at the start of a tunnel). With widths 2+2 vs 8+8, the budget
 	// should grow by a measurable margin.
-	worst := maxAxchgWritePlaintextBytes("example.com", false, 8, 8)
-	dyn := maxAxchgWritePlaintextBytes("example.com", false, 2, 2)
+	worst := maxAxchgWritePlaintextBytes("example.com", false, 8, 10, 8)
+	dyn := maxAxchgWritePlaintextBytes("example.com", false, 2, 4, 2)
 	if dyn-worst < 6 {
 		t.Fatalf("dynamic budget gain too small: worst=%d dyn=%d (expected ≥+6 bytes)", worst, dyn)
+	}
+}
+
+// TestAxchgBudgetWireLabelWidths pins the compact-wire (v4) budget gain: a
+// slot label costs 3 QNAME chars instead of the 16-hex cid, freeing 13
+// QNAME chars. Those chars hold base32 ciphertext (5 bits/char), so the
+// plaintext gain is floor(13*5/8) = 8 bytes/round (87→95 at
+// files.melforze.ru) — and the enlarged QNAME still fits 253 chars.
+func TestAxchgBudgetWireLabelWidths(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		domain string
+		tcp    bool
+	}{{"short-udp", "example.com", false}, {"short-tcp", "example.com", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := maxAxchgWriteWithReserve(tc.domain, tc.tcp, 8, 10, 8, 0, fullCIDLabel)
+			slot := maxAxchgWriteWithReserve(tc.domain, tc.tcp, 8, 10, 8, 0, gproxy.WireSlotLabelLen)
+			if slot-full != 8 {
+				t.Fatalf("slot plaintext gain=%d, want 8 (= floor(13 QNAME chars * 5/8)); full=%d slot=%d", slot-full, full, slot)
+			}
+			if got := assembleAxchgQueryLen(gproxy.WireSlotLabelLen, tc.domain, tc.tcp, slot); got > 253 {
+				t.Fatalf("slot-wire QNAME %d chars > 253 limit (domain=%q tcp=%v raw=%d)", got, tc.domain, tc.tcp, slot)
+			}
+			// A tunnel on the legacy wire must not see its budget change.
+			if dedup := maxAxchgWriteWithReserve(tc.domain, tc.tcp, 8, 10, 8, 0, fullCIDLabel); dedup != full {
+				t.Fatalf("legacy budget drifted: %d != %d", dedup, full)
+			}
+		})
 	}
 }
 
@@ -407,7 +487,7 @@ func TestMaxAxchgWritePlaintextBytes(t *testing.T) {
 // queries that overflow the 253-char QNAME and trigger server FORMERR.
 func TestMaxAxchgWritePlaintextBytesRefusesLongDomains(t *testing.T) {
 	tooLong := strings.Repeat("a", 200) + ".example.com"
-	if raw := maxAxchgWritePlaintextBytes(tooLong, false, 8, 8); raw >= 16 {
+	if raw := maxAxchgWritePlaintextBytes(tooLong, false, 8, 10, 8); raw >= 16 {
 		t.Fatalf("expected refusal-grade budget for 212-char domain, got %d", raw)
 	}
 }
@@ -416,10 +496,10 @@ func TestMaxAxchgWritePlaintextBytesRefusesLongDomains(t *testing.T) {
 // cid . writeSeq . [base32 data labels] . [x-tcp] . readNonce . smac . axchg
 // . domain. It returns the total QNAME char count for a worst-case payload
 // of `raw` plaintext bytes (raw + 16-byte AES-GCM tag, base32 expansion,
-// split into 63-char labels).
-func assembleAxchgQueryLen(domain string, tcp bool, raw int) int {
+// split into 63-char labels). cidLen is the tunnel-identity label width:
+// 16 for the legacy cid, gproxy.WireSlotLabelLen on the compact (v4) wire.
+func assembleAxchgQueryLen(cidLen int, domain string, tcp bool, raw int) int {
 	const (
-		cidLen     = 16
 		seqMaxLen  = 8 // hex chars, capped at uint32 in practice
 		nonceLen   = 8
 		ackLen     = 10 // a- + 8 hex chars
@@ -474,14 +554,29 @@ func fakeTCPDNS(t *testing.T) (addr string, stop func()) {
 						return
 					}
 					id := buf[:2]
-					resp := make([]byte, 0, 32)
+					// Echo the question section like a real resolver response:
+					// strict parsers match answers against the question, so a
+					// QDCOUNT=0 stub is not a realistic response shape.
+					nameEnd := 12
+					for nameEnd < len(buf) && buf[nameEnd] != 0 {
+						nameEnd += 1 + int(buf[nameEnd])
+					}
+					qEnd := nameEnd + 1 + 4
+					resp := make([]byte, 0, 64)
 					resp = append(resp, id...)
-					resp = append(resp, 0x80, 0x00) // QR=1
-					resp = append(resp, 0x00, 0x00) // qdcount
+					resp = append(resp, 0x80, 0x00) // QR=1, AA=0 (recursive-style)
+					if qEnd <= len(buf) {
+						resp = append(resp, 0x00, 0x01) // qdcount
+					} else {
+						resp = append(resp, 0x00, 0x00) // qdcount
+					}
 					resp = append(resp, 0x00, 0x01) // ancount
 					resp = append(resp, 0x00, 0x00) // ns
 					resp = append(resp, 0x00, 0x00) // ar
-					resp = append(resp, 0x00)       // name=root
+					if qEnd <= len(buf) {
+						resp = append(resp, buf[12:qEnd]...) // echo question
+					}
+					resp = append(resp, 0xC0, 0x0C) // answer name: pointer to question
 					resp = append(resp, 0x00, 16)   // TYPE=TXT
 					resp = append(resp, 0x00, 1)    // CLASS=IN
 					resp = append(resp, 0, 0, 0, 0) // TTL
@@ -688,6 +783,65 @@ func TestOldTCPReadLoopCannotDrainNewGenerationPending(t *testing.T) {
 		t.Fatal("old generation exchange unexpectedly succeeded")
 	}
 	pool.close()
+}
+
+// TestTCPPoolTimeoutRetriesOnlyOnSocketFailure pins the pool-level retry
+// policy: a timed-out exchange is one full deadline of evidence that the
+// answer is lost — surfacing it without a re-pick keeps the cost of a loss at
+// one deadline (and feeds honest timings to the RTO estimator), while a dead
+// socket still falls through to the second conn.
+func TestTCPPoolTimeoutRetriesOnlyOnSocketFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		killSocket bool
+		wantSeen   int
+	}{
+		{name: "timeout is not retried", killSocket: false, wantSeen: 1},
+		{name: "dead socket is retried", killSocket: true, wantSeen: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newTCPPool("scripted")
+			defer pool.close()
+			var seen atomic.Int32
+			dials := make(chan net.Conn, len(pool.conns))
+			for i := 0; i < cap(dials); i++ {
+				client, server := net.Pipe()
+				dials <- client
+				go func() {
+					defer server.Close()
+					var prefix [2]byte
+					if _, err := io.ReadFull(server, prefix[:]); err != nil {
+						return
+					}
+					body := make([]byte, binary.BigEndian.Uint16(prefix[:]))
+					if _, err := io.ReadFull(server, body); err != nil {
+						return
+					}
+					seen.Add(1)
+					if tc.killSocket {
+						return // socket dies right after the query: conn-class failure
+					}
+					// Never answer: the query deadline expires (loss).
+					_, _ = io.Copy(io.Discard, server)
+				}()
+			}
+			pool.dial = func(string, time.Duration) (net.Conn, error) { return <-dials, nil }
+
+			q, _ := buildTXTQuery("pool.example.com", 1)
+			_, err := pool.exchange(q, 150*time.Millisecond)
+			if err == nil {
+				t.Fatal("expected exchange error")
+			}
+			// The kill-socket subtest proves the re-pick is gone only if the
+			// timeout case is also single-shot: distinguish by error class.
+			if !tc.killSocket && !strings.Contains(err.Error(), "exchange timeout") {
+				t.Fatalf("want timeout error, got %v", err)
+			}
+			if got := seen.Load(); got != int32(tc.wantSeen) {
+				t.Fatalf("queries served=%d, want %d (err=%v)", got, tc.wantSeen, err)
+			}
+		})
+	}
 }
 
 func TestSkipDNSNameBranches(t *testing.T) {

@@ -88,12 +88,21 @@ func buildTXTQuery(name string, id uint16) ([]byte, error) {
 // parseTXTResponse concatenates all TXT character strings from every TXT RR
 // in the answer section. Returns an error on truncated/malformed responses
 // or non-success rcodes.
-func parseTXTResponse(resp []byte, expectID uint16) (string, error) {
+// parseTXTResponse validates a DNS response against the query it answers:
+// transaction ID, QR bit, and — critically — the question section.  The ID
+// alone is only 16 bits: a forwarder/recursive resolver (or middlebox) that
+// jumbles parallel answers, or a reflected query, can otherwise satisfy the
+// ID check and feed foreign bytes into the transfer.  Such bytes were caught
+// only by the final file HMAC, after the whole download had been wasted.
+func parseTXTResponse(resp []byte, expectID uint16, expectName string) (string, error) {
 	if len(resp) < 12 {
 		return "", errors.New("DNS response too short")
 	}
 	if binary.BigEndian.Uint16(resp[0:2]) != expectID {
 		return "", errors.New("DNS ID mismatch")
+	}
+	if resp[2]&0x80 == 0 {
+		return "", errors.New("DNS message is not a response")
 	}
 	if rcode := resp[3] & 0x0F; rcode != 0 {
 		name := rcodeNames[rcode]
@@ -108,7 +117,11 @@ func parseTXTResponse(resp []byte, expectID uint16) (string, error) {
 	qdcount := int(binary.BigEndian.Uint16(resp[4:6]))
 	ancount := int(binary.BigEndian.Uint16(resp[6:8]))
 	pos := 12
+	if qdcount < 1 {
+		return "", errors.New("DNS response has no question section")
+	}
 	for i := 0; i < qdcount; i++ {
+		nameStart := pos
 		var err error
 		pos, err = skipDNSName(resp, pos)
 		if err != nil {
@@ -116,6 +129,11 @@ func parseTXTResponse(resp []byte, expectID uint16) (string, error) {
 		}
 		if pos+4 > len(resp) {
 			return "", errors.New("truncated question section")
+		}
+		if i == 0 {
+			if err := checkQuestion(resp, nameStart, pos, expectName); err != nil {
+				return "", err
+			}
 		}
 		pos += 4
 	}
@@ -181,6 +199,74 @@ func skipDNSName(buf []byte, pos int) (int, error) {
 	return 0, errors.New("unterminated DNS name")
 }
 
+// decodeDNSName decodes a (possibly compressed) DNS name at pos. Compression
+// pointers are followed with a small hop budget so a garbled or malicious
+// message cannot spin the decoder.
+func decodeDNSName(buf []byte, pos int) (string, error) {
+	var sb strings.Builder
+	hops := 0
+	for {
+		if pos >= len(buf) {
+			return "", errors.New("truncated DNS name")
+		}
+		b := buf[pos]
+		switch {
+		case b == 0:
+			return sb.String(), nil
+		case b&0xC0 == 0xC0:
+			if pos+1 >= len(buf) {
+				return "", errors.New("truncated name pointer")
+			}
+			hops++
+			if hops > 4 {
+				return "", errors.New("excessive name pointer hops")
+			}
+			pos = int(binary.BigEndian.Uint16(buf[pos:pos+2]) & 0x3FFF)
+		case b&0xC0 != 0:
+			return "", errors.New("invalid label length byte")
+		default:
+			next := pos + 1 + int(b)
+			if next > len(buf) {
+				return "", errors.New("truncated label")
+			}
+			if sb.Len() > 0 {
+				sb.WriteByte('.')
+			}
+			sb.Write(buf[pos+1 : next])
+			pos = next
+		}
+	}
+}
+
+// checkQuestion verifies that the first question of a response is the question
+// we asked (case- and trailing-dot-insensitive per DNS rules) with type TXT
+// class IN. This is what makes cross-delivered answers from a jumbling
+// forwarder, and reflected queries, unambiguous errors instead of silent
+// payload substitutions.
+func checkQuestion(resp []byte, nameStart, qtypePos int, expectName string) error {
+	got, err := decodeDNSName(resp, nameStart)
+	if err != nil {
+		return err
+	}
+	if qtypePos+4 > len(resp) {
+		return errors.New("truncated question section")
+	}
+	qtype := binary.BigEndian.Uint16(resp[qtypePos : qtypePos+2])
+	qclass := binary.BigEndian.Uint16(resp[qtypePos+2 : qtypePos+4])
+	if qtype != dnsTypeTXT || qclass != 1 {
+		return fmt.Errorf("DNS question type mismatch: got %d/%d, want %d/1", qtype, qclass, dnsTypeTXT)
+	}
+	g := strings.TrimSuffix(got, ".")
+	e := strings.TrimSuffix(expectName, ".")
+	if e == "" {
+		return errors.New("expected question name is empty")
+	}
+	if !strings.EqualFold(g, e) {
+		return fmt.Errorf("DNS question mismatch: response for %q, want %q", got, expectName)
+	}
+	return nil
+}
+
 // udpResponseBufs recycles the maximum-size UDP read buffers. exchangeUDP
 // used to allocate a fresh 65 535-byte buffer per query — across the
 // bench_e2e matrix (~1.2 M queries) that was 77.24 GB of allocation
@@ -210,11 +296,12 @@ type udpPool struct {
 	addr   string
 	mu     sync.Mutex
 	idle   []*net.UDPConn
+	active map[*net.UDPConn]struct{}
 	closed bool
 }
 
 func newUDPPool(addr string) *udpPool {
-	return &udpPool{addr: addr}
+	return &udpPool{addr: addr, active: make(map[*net.UDPConn]struct{})}
 }
 
 // acquire checks out an idle socket or dials a fresh connected one.
@@ -227,6 +314,10 @@ func (p *udpPool) acquire(timeout time.Duration) (*net.UDPConn, error) {
 	if n := len(p.idle); n > 0 {
 		conn := p.idle[n-1]
 		p.idle = p.idle[:n-1]
+		if p.active == nil {
+			p.active = make(map[*net.UDPConn]struct{})
+		}
+		p.active[conn] = struct{}{}
 		p.mu.Unlock()
 		return conn, nil
 	}
@@ -240,6 +331,17 @@ func (p *udpPool) acquire(timeout time.Duration) (*net.UDPConn, error) {
 		_ = conn.Close()
 		return nil, errors.New("udp pool: unexpected conn type")
 	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = uc.Close()
+		return nil, errResolverClosed
+	}
+	if p.active == nil {
+		p.active = make(map[*net.UDPConn]struct{})
+	}
+	p.active[uc] = struct{}{}
+	p.mu.Unlock()
 	return uc, nil
 }
 
@@ -247,6 +349,7 @@ func (p *udpPool) acquire(timeout time.Duration) (*net.UDPConn, error) {
 // the pool was closed while the socket was checked out.
 func (p *udpPool) release(conn *net.UDPConn) {
 	p.mu.Lock()
+	delete(p.active, conn)
 	if p.closed {
 		p.mu.Unlock()
 		_ = conn.Close()
@@ -259,6 +362,9 @@ func (p *udpPool) release(conn *net.UDPConn) {
 // discard closes a socket whose state is no longer trustworthy (timeout or
 // I/O error) so it can never serve another query.
 func (p *udpPool) discard(conn *net.UDPConn) {
+	p.mu.Lock()
+	delete(p.active, conn)
+	p.mu.Unlock()
 	_ = conn.Close()
 }
 
@@ -270,6 +376,10 @@ func (p *udpPool) close() {
 	}
 	p.closed = true
 	idle := p.idle
+	for conn := range p.active {
+		idle = append(idle, conn)
+	}
+	p.active = nil
 	p.idle = nil
 	p.mu.Unlock()
 	for _, conn := range idle {

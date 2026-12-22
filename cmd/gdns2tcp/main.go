@@ -18,6 +18,7 @@ import (
 
 	"gdns2tcp/internal/clihelp"
 	"gdns2tcp/internal/dnsserver"
+	gproxy "gdns2tcp/internal/proxy"
 
 	"github.com/miekg/dns"
 )
@@ -46,6 +47,9 @@ func run() error {
 		allowProxy             bool
 		socksListen            string
 		socksIface             string
+		reverseAllowTargets    string
+		metricsAddr            string
+		socksMaxConnPerIP      int
 		socksNoAuth            bool
 		proxyMaxConn           int
 		proxyBufBytes          int
@@ -73,14 +77,21 @@ func run() error {
 	flag.BoolVar(&allowProxy, "allow-proxy", false, "enable the reverse SOCKS5 listener and agent DNS endpoints (apoll/aread/awrite/aclose/axchg). Off by default; pass -allow-proxy to turn on.")
 	flag.StringVar(&socksListen, "socks-listen", "127.0.0.1:9050", "TCP address for the operator-facing SOCKS5 listener")
 	flag.StringVar(&socksIface, "socks-iface", "", "if set, look up this interface's IPv4 address and use it as the SOCKS5 listen host (overrides the host portion of -socks-listen)")
+	flag.StringVar(&reverseAllowTargets, "reverse-allow-target", "", "CSV of TARGET_HOST:TARGET_PORT endpoints that agent-initiated reverse tunnels (rconnect) may dial; empty allows any well-formed target (same trust as SOCKS5 CONNECT)")
 	flag.BoolVar(&socksNoAuth, "socks-no-auth", true, "skip SOCKS5 username/password auth. Default: on; pass -socks-no-auth=false to require user=gdns2tcp password=<-secret>.")
 	flag.IntVar(&proxyMaxConn, "proxy-max-conn", 64, "maximum concurrent tunnel connections")
 	flag.IntVar(&proxyBufBytes, "proxy-buf-bytes", 1<<20, "per-tunnel buffer cap (bytes) in each direction")
+	flag.StringVar(&metricsAddr, "metrics-addr", "", "if set, expose Prometheus metrics on this addr (e.g. 127.0.0.1:9153/metrics)")
+	flag.IntVar(&socksMaxConnPerIP, "socks-max-conn-per-ip", 32, "maximum concurrent SOCKS5 connections per source IP (default 32; negative = unlimited)")
 	flag.StringVar(&cacheDir, "cache-dir", "", "durable download spool cache directory (default <data-dir>/.gdns2tcp-cache)")
 	flag.Int64Var(&cacheMaxBytes, "cache-max-bytes", dnsserver.DefaultCacheMaxBytes, "maximum durable download cache size in bytes")
 	flag.DurationVar(&cacheTTL, "cache-ttl", dnsserver.DefaultCacheTTL, "download cache retention duration")
 	flag.StringVar(&pprofAddr, "pprof-addr", "", "if set, expose net/http/pprof on this addr (e.g. 127.0.0.1:6060). Dev-only.")
+	zstdDict := flag.Bool("zstd-dict", false, "Emit shared-dictionary zstd frames (A4, flag 0x02) for compressible payloads. Enable ONLY after gdserver AND every gdagent peer run dictionary-aware binaries — decoding is always safe, emission is what needs the coordinated switch")
 	flag.Parse()
+	if *zstdDict {
+		gproxy.EnableDictionaryCompression(true)
+	}
 
 	if strings.TrimSpace(pprofAddr) != "" {
 		go func() {
@@ -141,8 +152,11 @@ func run() error {
 		MaxClientArtifactBytes: maxClientArtifactBytes,
 		AllowProxy:             allowProxy,
 		SocksNoAuth:            socksNoAuth,
+		ReverseAllowTargets:    splitCSV(reverseAllowTargets),
 		ProxyMaxConn:           proxyMaxConn,
 		ProxyBufBytes:          proxyBufBytes,
+		SocksMaxConnPerIP:      socksMaxConnPerIP,
+		MetricsAddr:            metricsAddr,
 		CacheDir:               cacheDir,
 		CacheMaxBytes:          cacheMaxBytes,
 		CacheTTL:               cacheTTL,
@@ -186,7 +200,7 @@ func run() error {
 		if socksNoAuth {
 			host, _, _ := net.SplitHostPort(socksListen)
 			if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-				log.Printf("WARNING: -socks-no-auth + -socks-listen=%s is an open relay reachable by anyone who can route to that address", socksListen)
+				log.Printf("WARNING: -socks-no-auth + -socks-listen=%s is an open relay reachable by anyone who can route to that address; mitigations: -socks-no-auth=false, a firewall allowlist, or -socks-max-conn-per-ip (current %d; negative = unlimited)", socksListen, socksMaxConnPerIP)
 			}
 		}
 	}
@@ -199,6 +213,15 @@ func run() error {
 	go func() { errCh <- tcpSrv.ListenAndServe() }()
 	if allowProxy {
 		go func() { errCh <- server.ServeSOCKS5(socksListen) }()
+	}
+	if strings.TrimSpace(metricsAddr) != "" {
+		mh := server.MetricsHandler()
+		go func() {
+			log.Printf("metrics listening on http://%s/metrics", metricsAddr)
+			if err := http.ListenAndServe(metricsAddr, mh); err != nil {
+				log.Printf("metrics exited: %v", err)
+			}
+		}()
 	}
 	var firstErr error
 	select {
@@ -216,7 +239,13 @@ func run() error {
 }
 
 func newDNSServers(addr string, handler dns.Handler) (*dns.Server, *dns.Server) {
-	udp := &dns.Server{Addr: addr, Net: "udp", Handler: handler}
+	// UDPSize is the READ buffer miekg/dns uses for incoming datagrams and
+	// it defaults to 512 B — enough for every historical query shape (the
+	// axchg QNAME wall is 253 chars) but not for the C1 ADDITIONAL-section
+	// uplink, whose bundled queries reach ~1200 B. The reply direction has
+	// always been multi-KB (EDNS 8192); without this the read side silently
+	// truncates every oversized QUERY into an unparseable datagram.
+	udp := &dns.Server{Addr: addr, Net: "udp", Handler: handler, UDPSize: 8192}
 	// gdns2tcp keeps several pipelined DNS requests in flight per connection.
 	// miekg/dns otherwise closes a TCP connection after 128 queries, which can
 	// discard a response for an already-applied axchg and force an ambiguous
@@ -279,12 +308,15 @@ func installUsage() {
 						{Names: "-socks-no-auth=<bool>", Description: "skip SOCKS username/password auth (default true); set false for user=gdns2tcp and password=secret"},
 						{Names: "-proxy-max-conn <n>", Description: "maximum concurrent tunnel connections (default 64)"},
 						{Names: "-proxy-buf-bytes <n>", Description: "per-tunnel buffer cap per direction in bytes (default 1048576)"},
+						{Names: "-socks-max-conn-per-ip <n>", Description: "max concurrent SOCKS5 connections per source IP (default 32; negative = unlimited)"},
+						{Names: "-reverse-allow-target <h:p,h:p>", Description: "only these targets may be dialed by agent-initiated reverse tunnels (rconnect); empty = any well-formed target"},
 					},
 				},
 				{
 					Title: "Diagnostics",
 					Flags: []clihelp.Flag{
 						{Names: "-pprof-addr <host:port>", Description: "enable net/http/pprof on this address; development only"},
+						{Names: "-metrics-addr <host:port>", Description: "expose Prometheus counters (/metrics) on this address; bind loopback unless you intend to expose them"},
 					},
 				},
 				{
@@ -300,6 +332,18 @@ func installUsage() {
 			},
 		)
 	}
+}
+
+// splitCSV trims and drops empty entries so flag values like "a,, b," behave
+// like plain lists instead of feeding empty entries into validation.
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if entry := strings.TrimSpace(part); entry != "" {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 // resolveInterfaceIPv4 returns the first usable IPv4 address bound to the

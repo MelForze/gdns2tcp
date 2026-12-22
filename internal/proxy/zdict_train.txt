@@ -1,0 +1,31 @@
+Training corpus for the shared zstd dictionary (A4). Regenerate with:
+
+    zstd --train -r internal/proxy/zdict_train.txt* --maxdict=8192 -o internal/proxy/zdict.bin
+
+(compression level 1 is what the shared encoder uses; the dictionary is
+surface text only — no private data — so it is safe to keep in-tree).
+
+---snip--- following blocks are repeated verbatim in the training set ---
+GET /live261127-2m.bin HTTP/1.1
+Host: 127.0.0.1:19988
+User-Agent: curl/8.5.0
+Accept: */*
+Accept-Encoding: identity
+Content-Type: application/json
+Content-Length: 4096
+Connection: keep-alive
+X-Forwarded-For: 127.0.0.1
+{"id":"0123456789abcdef","seq":0,"status":"ok","session":"alive","payload":"chunk"}
+{"command":"axchg","cid":"0123456789abcdef","writeSeq":0,"readNonce":0,"ack":0}
+{"shard":"files.melforze.ru","target":"127.0.0.1:19988","offset":0,"length":4096}
+HTTP/1.1 200 OK
+Content-Type: application/octet-stream
+Accept-Ranges: bytes
+upstream half-close cid=0123456789abcdef (operator EOF)
+upstream EOF cid=0123456789abcdef
+"error":"upstream unreachable","retry":true,"backoff":250
+{"pollID":"0123456789abcdef","state":"ready","wire":"tcp","workers":32}
+GET / HTTP/1.1
+Host: files.melforze.ru
+application/json; charset=utf-8
+x-tcp,axchg,aread,awrite,aeof,aopen,apoll,aclose,astatus

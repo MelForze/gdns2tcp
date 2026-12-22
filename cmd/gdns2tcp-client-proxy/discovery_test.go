@@ -376,7 +376,7 @@ func startDiscoveryDNSServer(t *testing.T, handler dns.Handler) string {
 		t.Fatal(err)
 	}
 
-	udpServer := &dns.Server{PacketConn: packetConn, Net: "udp", Handler: handler}
+	udpServer := &dns.Server{UDPSize: 8192, PacketConn: packetConn, Net: "udp", Handler: handler}
 	tcpServer := &dns.Server{Listener: tcpListener, Net: "tcp", Handler: handler, MaxTCPQueries: -1}
 	var shutdownOnce sync.Once
 	shutdown := func() {

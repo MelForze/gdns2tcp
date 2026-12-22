@@ -85,7 +85,7 @@ func TestTCPRecoverySingleEOFAndConcurrentClose(t *testing.T) {
 		if err != nil || n == 1 {
 			return
 		}
-		resp := makeTXTResp(binary.BigEndian.Uint16(q), "OK")
+		resp := makeTXTResp(q, "OK")
 		var prefix [2]byte
 		binary.BigEndian.PutUint16(prefix[:], uint16(len(resp)))
 		_, _ = c.Write(append(prefix[:], resp...))
@@ -100,4 +100,56 @@ func TestTCPRecoverySingleEOFAndConcurrentClose(t *testing.T) {
 	go func() { p.close(); close(closed) }()
 	_, _ = p.exchange(q, time.Second)
 	<-closed
+}
+
+// A successful UDP probe cannot establish that TCP fallback is reachable.
+// TC followed by a silent TCP peer must fail within the query timeout.
+func TestResolverTruncatedUDPWithBlockedTCPIsBounded(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	addr, accepted := recoveryDNSServer(t, func(c net.Conn, _ int) {
+		_, _ = readRecoveryQuery(c)
+		<-release
+	})
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, peer, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			resp := append([]byte(nil), buf[:n]...)
+			resp[2] |= 0x82 // QR + TC
+			_, _ = pc.WriteTo(resp, peer)
+		}
+	}()
+	host, port, _ := net.SplitHostPort(addr)
+	r := &txtResolver{server: host, port: port, retries: 1, timeout: 80 * time.Millisecond}
+	defer r.close()
+	started := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.query("lookup.files.test")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("blocked fallback reported success")
+		}
+	case <-time.After(time.Second):
+		r.close()
+		t.Fatal("blocked fallback hung")
+	}
+	if elapsed := time.Since(started); elapsed > 300*time.Millisecond {
+		t.Fatalf("blocked fallback exceeded timeout budget: %v", elapsed)
+	}
+	if accepted.Load() == 0 {
+		t.Fatal("test never reached TCP fallback")
+	}
 }

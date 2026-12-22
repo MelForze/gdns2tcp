@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/rand"
-	"encoding/binary"
 	"net"
 	"os"
 	"path/filepath"
@@ -58,7 +57,7 @@ func TestUploadAdaptiveDrainsLastJobs(t *testing.T) {
 				} else if labels[0] == "EnCoDiNg" {
 					value = "base64"
 				}
-				resp := makeTXTResp(binary.BigEndian.Uint16(q), value)
+				resp := makeTXTResp(q, value)
 				if fail {
 					resp[3] |= 2
 				}

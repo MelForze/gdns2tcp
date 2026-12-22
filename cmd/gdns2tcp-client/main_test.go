@@ -888,10 +888,10 @@ func TestMultiShardFailoverListUploadAndDownload(t *testing.T) {
 		dnsServer: "127.0.0.1", dnsPort: strconv.Itoa(addr.Port), retries: 2, chunkSize: 60,
 		parallelism: 4, batch: 4, maxDownloadBytes: defaultMaxDownloadBytes, noResume: true,
 	}
-	// Final upload publication includes fsync/decrypt/decompress work and can
-	// legitimately exceed 100 ms under the race detector. Keep the timeout
-	// below the production default while avoiding a test-only false failure.
-	resolver := &txtResolver{server: cfg.dnsServer, port: cfg.dnsPort, retries: cfg.retries, timeout: 2 * time.Second}
+	// Cold download preparation and upload publication include PBKDF2 and
+	// disk work. Use the production timeout: under -race on a busy VPS the
+	// cold build can exceed two seconds without a transport failure.
+	resolver := &txtResolver{server: cfg.dnsServer, port: cfg.dnsPort, retries: cfg.retries, timeout: 5 * time.Second}
 	defer resolver.close()
 	if err := listFiles(resolver, cfg); err != nil {
 		t.Fatal(err)

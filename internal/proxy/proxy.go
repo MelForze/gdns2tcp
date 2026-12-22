@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 )
@@ -25,15 +26,17 @@ const (
 	// AxchgTCPMarker is the optional transport marker used in axchg query
 	// names. It deliberately contains '-' so it cannot collide with base32
 	// ciphertext labels, which only use A-Z and 2-7.
-	AxchgTCPMarker = "x-tcp"
+	AxchgTCPMarker    = "x-tcp"
+	MinResponseBudget = 128
+	MaxResponseBudget = 7168
 
 	// MaxReadBytes caps the plaintext size of a single aread/axchg response
 	// so the resulting (AEAD-sealed → base64-chunked) TXT record fits inside
 	// an 8192-byte EDNS0 UDP buffer with headroom. Sized for axchg which
 	// adds an "ACK <seq>" segment on top of the aread payload; pure-aread
-	// has a few hundred bytes of extra slack. The proxy assumes a direct
-	// agent→server DNS path; if you tunnel through a 4 KB-capped resolver,
-	// switch the agent to -tcp.
+	// has a few hundred bytes of extra slack. Negotiated v3 UDP exchanges
+	// request smaller reads and can fragment retained ciphertext when the
+	// path cannot carry this legacy ceiling.
 	MaxReadBytes    = 5600
 	MaxReadBytesTCP = 48000
 
@@ -75,6 +78,38 @@ func ValidCID(s string) bool {
 		}
 	}
 	return true
+}
+
+// WireSlotLabelLen is the label length of a compact-wire (v4) tunnel alias.
+// Format dispatch between the full cid and a slot is purely by length: the
+// legacy cid is always exactly 16 chars, so a 3-char label cannot collide.
+const WireSlotLabelLen = 3 // 3 lowercase hex chars = 4096 aliases
+
+// ValidWireSlot reports whether s is a well-formed compact-wire (v4) slot
+// label — the shape registered server-side for a tunnel so axchg/aread/
+// awrite/aclose/aeof queries can drop the 16-char cid. Whether the slot is
+// REGISTERED is a separate server-side lookup; this is just the cheap
+// malformed-input gate, exactly like ValidCID.
+func ValidWireSlot(s string) bool {
+	if len(s) != WireSlotLabelLen {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= '0' && c <= '9':
+		case c >= 'a' && c <= 'f':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ValidTunnelLabel accepts either wire shape of a tunnel's first label.
+// Handlers use it in place of ValidCID so compact-wire slot aliases pass
+// the malformed-label gate and fall through to the normal lookup path.
+func ValidTunnelLabel(s string) bool {
+	return ValidCID(s) || ValidWireSlot(s)
 }
 
 // EncodeTarget converts a "host:port" tuple into DNS-safe lowercase base32
@@ -124,6 +159,50 @@ func DecodeTarget(labels []string) (host string, port int, err error) {
 	port, err = strconv.Atoi(s[idx+1:])
 	if err != nil {
 		return "", 0, fmt.Errorf("invalid port: %w", err)
+	}
+	if port <= 0 || port > 65535 {
+		return "", 0, fmt.Errorf("port out of range: %d", port)
+	}
+	return host, port, nil
+}
+
+// MaxTargetBytes caps the raw "host:port" length of a reverse-tunnel
+// (rconnect, TIER F) target. The target rides in the request QNAME, so a
+// long host would blow the 253-char name budget once base32-encoded; 100
+// chars covers every real host:port while leaving room for cid + auth
+// labels on a typical zone name.
+const MaxTargetBytes = 100
+
+// ParseTarget validates a remote tunnel target in "host:port" form and
+// returns its parts. It is the shared gate for the rconnect (TIER F reverse
+// SOCKS-tunnel) path: the agent parses its -reverse-target flag through it
+// and the server re-validates the decoded wire target before dialing, so a
+// malformed or oversized target can never reach net.Dial. Outer whitespace
+// is trimmed; host must be non-empty and free of inner whitespace/control
+// characters; port must be numeric in 1..65535.
+func ParseTarget(s string) (host string, port int, err error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", 0, errors.New("target is required")
+	}
+	if len(s) > MaxTargetBytes {
+		return "", 0, fmt.Errorf("target is %d bytes; limit is %d", len(s), MaxTargetBytes)
+	}
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil {
+		return "", 0, fmt.Errorf("target %q is not host:port: %w", s, err)
+	}
+	if host == "" {
+		return "", 0, errors.New("target host is empty")
+	}
+	for i := 0; i < len(host); i++ {
+		if c := host[i]; c <= ' ' || c == 0x7f {
+			return "", 0, fmt.Errorf("target host contains whitespace/control byte %q", string(rune(c)))
+		}
+	}
+	port, err = strconv.Atoi(portStr)
+	if err != nil {
+		return "", 0, fmt.Errorf("target port %q is not numeric: %w", portStr, err)
 	}
 	if port <= 0 || port > 65535 {
 		return "", 0, fmt.Errorf("port out of range: %d", port)

@@ -287,7 +287,7 @@ func EncodeFilenameLabels(filename string) ([]string, error) {
 }
 
 func DecodeFilenameLabels(labels []string) (string, error) {
-	if len(labels) < 2 || labels[0] != FilenamePrefix {
+	if len(labels) < 2 || !strings.EqualFold(labels[0], FilenamePrefix) {
 		return "", errors.New("missing filename encoding prefix")
 	}
 	// New wire is lowercase (base32LowerNoPadding); older peers may still

@@ -113,26 +113,51 @@ type e2eServer struct {
 func startServer(t *testing.T, domain, secret string, allowProxy bool) *e2eServer {
 	t.Helper()
 	dataDir := t.TempDir()
-	dnsPort := freeUDPPort(t)
-	cmd := exec.Command(bin(t, "gdns2tcp"),
-		"-d", domain, "-p", secret,
-		"-l", "127.0.0.1", "-port", fmt.Sprint(dnsPort),
-		"-data-dir", dataDir,
-	)
-	socks := ""
-	if allowProxy {
-		socks = fmt.Sprintf("127.0.0.1:%d", freeTCPPort(t))
-		cmd.Args = append(cmd.Args, "-allow-proxy", "-socks-listen", socks)
+	// The reserve-then-release port dance (freeUDPPort/freeTCPPort) is racy
+	// when several test packages run in parallel: the kernel can hand the
+	// just-released ephemeral port to another test's listener before our
+	// child binds it, and the server exits immediately with
+	// "bind: address already in use". Detect that class of INSTANT exit and
+	// retry with fresh ports (bounded) instead of failing the test on an
+	// environmental flake; a server that stays up briefly is the caller's
+	// to drive through waitReady as before.
+	var lastErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		dnsPort := freeUDPPort(t)
+		cmd := exec.Command(bin(t, "gdns2tcp"),
+			"-d", domain, "-p", secret,
+			"-l", "127.0.0.1", "-port", fmt.Sprint(dnsPort),
+			"-data-dir", dataDir,
+		)
+		socks := ""
+		if allowProxy {
+			socks = fmt.Sprintf("127.0.0.1:%d", freeTCPPort(t))
+			cmd.Args = append(cmd.Args, "-allow-proxy", "-socks-listen", socks)
+		}
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start server: %v", err)
+		}
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		select {
+		case err := <-exited:
+			// Instant death — almost surely our port got stolen. Reap is
+			// done (Wait returned); loop for fresh ports.
+			lastErr = err
+			continue
+		case <-time.After(1500 * time.Millisecond):
+			// Still alive after the bind window: a port collision would
+			// have exited long before. Keep it.
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			<-exited // reap
+		})
+		return &e2eServer{cmd: cmd, dnsPort: dnsPort, socksAdr: socks, dataDir: dataDir}
 	}
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start server: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
-	})
-	return &e2eServer{cmd: cmd, dnsPort: dnsPort, socksAdr: socks, dataDir: dataDir}
+	t.Fatalf("server failed to bind after 8 attempts (port collisions?): last exit %v", lastErr)
+	return nil
 }
 
 // waitReady polls the server with a client -list until it answers.

@@ -3394,7 +3394,9 @@ func TestProxyAgentEndpointValidationMatrix(t *testing.T) {
 	assertResponse("poll auth", s.proxyAgentPoll(nil, now, "127.0.0.1"), proxyAuthFailResponse)
 	assertResponse("poll payload", s.proxyAgentPoll(authArgs("apoll", "a", "b", "c"), now, "127.0.0.1"), "ERR malformed")
 	assertResponse("poll id", s.proxyAgentPoll(authArgs("apoll", "not-a-poll-id"), now, "127.0.0.1"), "ERR bad poll")
-	assertResponse("poll version", s.proxyAgentPoll(authArgs("apoll", "0123456789abcdef", "v3"), now, "127.0.0.1"), "ERR malformed")
+	assertResponse("poll version", s.proxyAgentPoll(authArgs("apoll", "0123456789abcdef", "v9"), now, "127.0.0.1"), "ERR malformed")
+	assertResponse("poll v4", s.proxyAgentPoll(authArgs("apoll", "0123456789abcdef", "v4"), now, "127.0.0.1"), "V4 EMPTY")
+	assertResponse("poll v3", s.proxyAgentPoll(authArgs("apoll", "0123456789abcdef", "v3"), now, "127.0.0.1"), "V3 EMPTY")
 	if validPollID("0123456789abcdeg") || validPollID("short") {
 		t.Fatal("invalid poll ID accepted")
 	}
@@ -3420,14 +3422,14 @@ func TestProxyAgentEndpointValidationMatrix(t *testing.T) {
 	assertResponse("open wrong lease", s.proxyAgentOpen(authArgs("aopen", cid, "fedcba9876543210", "ok"), now), "ERR lease")
 
 	assertResponse("read arity", s.proxyAgentRead(nil, now), "ERR malformed")
-	assertResponse("read cid", s.proxyAgentRead([]string{"bad", "1", "x"}, now), "ERR bad cid")
+	assertResponse("read cid", s.proxyAgentRead([]string{"zz", "1", "x"}, now), "ERR bad cid")
 	assertResponse("read nonce", s.proxyAgentRead([]string{cid, "xyz", "x"}, now), "ERR bad nonce")
 	assertResponse("read marker", s.proxyAgentRead([]string{cid, "1", "bad-marker", "x"}, now), "ERR malformed")
 	assertResponse("read unknown", s.proxyAgentRead([]string{"0123456789abcdef", "1", "x"}, now), "CLOSED")
 	assertResponse("read mac", s.proxyAgentRead([]string{cid, "1", "wrong"}, now), proxyAuthFailResponse)
 
 	assertResponse("write arity", s.proxyAgentWrite(nil, now), "ERR malformed")
-	assertResponse("write cid", s.proxyAgentWrite([]string{"bad", "1", "x", "x"}, now), "ERR bad cid")
+	assertResponse("write cid", s.proxyAgentWrite([]string{"zz", "1", "x", "x"}, now), "ERR bad cid")
 	assertResponse("write seq", s.proxyAgentWrite([]string{cid, "xyz", "x", "x"}, now), "ERR bad seq")
 	assertResponse("write unknown", s.proxyAgentWrite([]string{"0123456789abcdef", "1", "x", "x"}, now), "ERR unknown cid")
 	assertResponse("write mac", s.proxyAgentWrite([]string{cid, "1", "x", "wrong"}, now), proxyAuthFailResponse)
@@ -3442,20 +3444,20 @@ func TestProxyAgentEndpointValidationMatrix(t *testing.T) {
 	assertResponse("write ciphertext", s.proxyAgentWrite([]string{cid, "1", "aa", protocol.SessionMAC(key, "awrite", 1)}, now), "ERR open")
 
 	assertResponse("close arity", s.proxyAgentClose(nil, now), "ERR malformed")
-	assertResponse("close cid", s.proxyAgentClose([]string{"bad", "1", "x"}, now), "ERR bad cid")
+	assertResponse("close cid", s.proxyAgentClose([]string{"zz", "1", "x"}, now), "ERR bad cid")
 	assertResponse("close nonce", s.proxyAgentClose([]string{cid, "xyz", "x"}, now), "ERR bad nonce")
 	assertResponse("close unknown", s.proxyAgentClose([]string{"0123456789abcdef", "1", "x"}, now), "OK")
 	assertResponse("close mac", s.proxyAgentClose([]string{cid, "1", "wrong"}, now), proxyAuthFailResponse)
 
-	assertResponse("exchange arity", s.proxyAgentExchange(nil, now), "ERR malformed")
-	assertResponse("exchange cid", s.proxyAgentExchange([]string{"bad", "0", "1", "x"}, now), "ERR bad cid")
-	assertResponse("exchange seq", s.proxyAgentExchange([]string{cid, "xyz", "1", "x"}, now), "ERR bad seq")
-	assertResponse("exchange nonce", s.proxyAgentExchange([]string{cid, "0", "xyz", "x"}, now), "ERR bad nonce")
-	assertResponse("exchange ack", s.proxyAgentExchange([]string{cid, "0", "a-xyz", "1", "x"}, now), "ERR bad ack")
-	assertResponse("exchange unknown", s.proxyAgentExchange([]string{"0123456789abcdef", "0", "1", "x"}, now), "CLOSED")
-	assertResponse("exchange mac", s.proxyAgentExchange([]string{cid, "0", "2", "wrong"}, now), proxyAuthFailResponse)
-	assertResponse("exchange missing write", s.proxyAgentExchange([]string{cid, "1", "3", protocol.SessionMAC(key, "axchg", 3)}, now), "ERR malformed")
-	assertResponse("exchange encoding", s.proxyAgentExchange([]string{cid, "1", "!", "4", protocol.SessionMAC(key, "axchg", 4)}, now), "ERR illegal base32 data at input byte 0")
+	assertResponse("exchange arity", s.proxyAgentExchange(nil, now, nil), "ERR malformed")
+	assertResponse("exchange cid", s.proxyAgentExchange([]string{"zz", "0", "1", "x"}, now, nil), "ERR bad cid")
+	assertResponse("exchange seq", s.proxyAgentExchange([]string{cid, "xyz", "1", "x"}, now, nil), "ERR bad seq")
+	assertResponse("exchange nonce", s.proxyAgentExchange([]string{cid, "0", "xyz", "x"}, now, nil), "ERR bad nonce")
+	assertResponse("exchange ack", s.proxyAgentExchange([]string{cid, "0", "a-xyz", "1", "x"}, now, nil), "ERR bad ack")
+	assertResponse("exchange unknown", s.proxyAgentExchange([]string{"0123456789abcdef", "0", "1", "x"}, now, nil), "CLOSED")
+	assertResponse("exchange mac", s.proxyAgentExchange([]string{cid, "0", "2", "wrong"}, now, nil), proxyAuthFailResponse)
+	assertResponse("exchange missing write", s.proxyAgentExchange([]string{cid, "1", "3", protocol.SessionMAC(key, "axchg", 3)}, now, nil), "ERR malformed")
+	assertResponse("exchange encoding", s.proxyAgentExchange([]string{cid, "1", "!", "4", protocol.SessionMAC(key, "axchg", 4)}, now, nil), "ERR illegal base32 data at input byte 0")
 }
 
 func TestProxyAgentEndpointsReportDisabled(t *testing.T) {
@@ -3468,7 +3470,7 @@ func TestProxyAgentEndpointsReportDisabled(t *testing.T) {
 		"aread":   s.proxyAgentRead(nil, now),
 		"awrite":  s.proxyAgentWrite(nil, now),
 		"aclose":  s.proxyAgentClose(nil, now),
-		"axchg":   s.proxyAgentExchange(nil, now),
+		"axchg":   s.proxyAgentExchange(nil, now, nil),
 	} {
 		if len(response) != 1 || response[0] != proxyDisabledResponse {
 			t.Fatalf("%s disabled response=%v", name, response)
@@ -3754,11 +3756,11 @@ func TestProxyAgentExchangeCachesLostResponseUntilReadACK(t *testing.T) {
 
 	nonce := uint64(1)
 	args := []string{cid, "0", strconv.FormatUint(nonce, 16), protocol.SessionMAC(rc.sessionKey, "axchg", nonce)}
-	first := s.proxyAgentExchange(args, time.Now())
+	first := s.proxyAgentExchange(args, time.Now(), nil)
 	if len(first) < 2 || !strings.HasPrefix(first[1], "DATA ") {
 		t.Fatalf("first axchg response=%v", first)
 	}
-	second := s.proxyAgentExchange(args, time.Now())
+	second := s.proxyAgentExchange(args, time.Now(), nil)
 	if strings.Join(second, "|") != strings.Join(first, "|") {
 		t.Fatalf("duplicate axchg did not return cached response: first=%v second=%v", first, second)
 	}
@@ -3777,7 +3779,7 @@ func TestProxyAgentExchangeCachesLostResponseUntilReadACK(t *testing.T) {
 	// ACK-retained outbound data instead of becoming a false auth failure.
 	delete(rc.responseCache, nonce)
 	rc.mu.Unlock()
-	third := s.proxyAgentExchange(args, time.Now())
+	third := s.proxyAgentExchange(args, time.Now(), nil)
 	if strings.Join(third, "|") != strings.Join(first, "|") {
 		t.Fatalf("evicted duplicate did not recover retained data: first=%v retry=%v", first, third)
 	}
@@ -3790,7 +3792,7 @@ func TestProxyAgentExchangeCachesLostResponseUntilReadACK(t *testing.T) {
 
 	ackNonce := uint64(2)
 	ackArgs := []string{cid, "0", "a-1", strconv.FormatUint(ackNonce, 16), protocol.SessionMAC(rc.sessionKey, "axchg", ackNonce)}
-	_ = s.proxyAgentExchange(ackArgs, time.Now())
+	_ = s.proxyAgentExchange(ackArgs, time.Now(), nil)
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	if len(rc.outbound) != 0 || rc.readAck != 1 {
@@ -4037,7 +4039,7 @@ func TestProxyAgentExchangePureRead(t *testing.T) {
 	nonce := uint64(1)
 	smac := protocol.SessionMAC(rc.sessionKey, "axchg", nonce)
 	args := []string{cid, "0", strconv.FormatUint(nonce, 16), smac}
-	resp := s.proxyAgentExchange(args, time.Now().UTC())
+	resp := s.proxyAgentExchange(args, time.Now().UTC(), nil)
 	if len(resp) < 2 || resp[0] != "ACK 0" || resp[1] != "EMPTY" { // 0 is "0" in both bases
 		t.Fatalf("expected [ACK 0, EMPTY], got %v", resp)
 	}
@@ -4045,7 +4047,7 @@ func TestProxyAgentExchangePureRead(t *testing.T) {
 
 func TestProxyAgentExchangeValidationAndWriteErrorBranches(t *testing.T) {
 	disabled := newTestServer(t)
-	if got := disabled.proxyAgentExchange(nil, time.Now()); got[0] != proxyDisabledResponse {
+	if got := disabled.proxyAgentExchange(nil, time.Now(), nil); got[0] != proxyDisabledResponse {
 		t.Fatalf("disabled axchg=%v", got)
 	}
 	s := proxyTestServer(t)
@@ -4054,13 +4056,14 @@ func TestProxyAgentExchangeValidationAndWriteErrorBranches(t *testing.T) {
 		want string
 	}{
 		{[]string{"x"}, "ERR malformed"},
-		{[]string{"bad", "0", "1", "x"}, "ERR bad cid"},
+		{[]string{"zz", "0", "1", "x"}, "ERR bad cid"},
+		{[]string{"bad", "0", "1", "x"}, "CLOSED"}, // well-formed but unregistered v4 slot: bysame-not-found as unknown cid
 		{[]string{"0123456789abcdef", "zz", "1", "x"}, "ERR bad seq"},
 		{[]string{"0123456789abcdef", "0", "zz", "x"}, "ERR bad nonce"},
 		{[]string{"0123456789abcdef", "0", "a-zz", "1", "x"}, "ERR bad ack"},
 		{[]string{"0123456789abcdef", "0", "1", "x"}, "CLOSED"},
 	} {
-		if got := s.proxyAgentExchange(tc.args, time.Now()); len(got) != 1 || got[0] != tc.want {
+		if got := s.proxyAgentExchange(tc.args, time.Now(), nil); len(got) != 1 || got[0] != tc.want {
 			t.Fatalf("axchg(%v)=%v, want %q", tc.args, got, tc.want)
 		}
 	}
@@ -4071,11 +4074,11 @@ func TestProxyAgentExchangeValidationAndWriteErrorBranches(t *testing.T) {
 	}
 	defer op.Close()
 	defer peer.Close()
-	if got := s.proxyAgentExchange([]string{cid, "0", "1", "wrong"}, time.Now()); got[0] != proxyAuthFailResponse {
+	if got := s.proxyAgentExchange([]string{cid, "0", "1", "wrong"}, time.Now(), nil); got[0] != proxyAuthFailResponse {
 		t.Fatalf("bad MAC axchg=%v", got)
 	}
 	nonce := uint64(2)
-	if got := s.proxyAgentExchange([]string{cid, "1", "2", protocol.SessionMAC(rc.sessionKey, "axchg", nonce)}, time.Now()); got[0] != "ERR malformed" {
+	if got := s.proxyAgentExchange([]string{cid, "1", "2", protocol.SessionMAC(rc.sessionKey, "axchg", nonce)}, time.Now(), nil); got[0] != "ERR malformed" {
 		t.Fatalf("missing write payload axchg=%v", got)
 	}
 
@@ -4111,7 +4114,7 @@ func TestProxyAgentExchangeValidationAndWriteErrorBranches(t *testing.T) {
 		t.Fatalf("bad compressed write=%q", got)
 	}
 	_ = peer.Close()
-	valid := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, 1, rc.compressor.Encode([]byte("write fails")))
+	valid := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, 1, rc.codec.Load().Encode([]byte("write fails")))
 	validLabel := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(valid)
 	if got := s.applyAxchgWrite(rc, 1, []string{validLabel}, time.Now()); got != "ERR write" {
 		t.Fatalf("operator write failure=%q", got)
@@ -4142,7 +4145,7 @@ func TestProxyAgentExchangeWriteAndRead(t *testing.T) {
 
 	// Write-side chunk: seal "agent-bytes" as seq=1.
 	seal := func(seq uint64, data []byte) string {
-		ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.compressor.Encode(data))
+		ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.codec.Load().Encode(data))
 		return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(ct))
 	}
 	enc1 := seal(1, []byte("agent-bytes"))
@@ -4161,7 +4164,7 @@ func TestProxyAgentExchangeWriteAndRead(t *testing.T) {
 	nonce := uint64(1)
 	smac := protocol.SessionMAC(rc.sessionKey, "axchg", nonce)
 	args := []string{cid, "1", enc1, strconv.FormatUint(nonce, 16), smac}
-	resp := s.proxyAgentExchange(args, time.Now().UTC())
+	resp := s.proxyAgentExchange(args, time.Now().UTC(), nil)
 	if len(resp) < 2 {
 		t.Fatalf("expected at least 2 segs, got %v", resp)
 	}
@@ -4209,7 +4212,7 @@ func TestReverseHalfCloseAllowsAgentWrite(t *testing.T) {
 
 	// Agent should still be able to write after operator half-close.
 	seal := func(seq uint64, data []byte) string {
-		ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.compressor.Encode(data))
+		ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.codec.Load().Encode(data))
 		return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(ct))
 	}
 	enc1 := seal(1, []byte("response"))
@@ -4313,7 +4316,7 @@ func TestProxyAgentWriteWindowedSeq(t *testing.T) {
 	s.reverse.mu.Unlock()
 
 	seal := func(seq uint64, data []byte) string {
-		ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.compressor.Encode(data))
+		ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.codec.Load().Encode(data))
 		return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(ct))
 	}
 
@@ -4388,7 +4391,7 @@ func TestProxyAgentWriteDuplicateSeqNoDoubleDelivery(t *testing.T) {
 	}()
 
 	enc := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(
-		gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, 1, rc.compressor.Encode([]byte("first"))),
+		gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, 1, rc.codec.Load().Encode([]byte("first"))),
 	))
 	args := sessionAwriteArgs(cid, rc.sessionKey, 1, []string{enc})
 	now := time.Now().UTC()
@@ -4432,7 +4435,7 @@ func TestProxyAgentWriteWindowDeep(t *testing.T) {
 	s.reverse.mu.Unlock()
 
 	seal := func(seq uint64, data []byte) string {
-		ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.compressor.Encode(data))
+		ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.codec.Load().Encode(data))
 		return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(ct))
 	}
 
@@ -4486,7 +4489,7 @@ func TestProxyAgentWriteWindowExhaustion(t *testing.T) {
 	// is `seqAgentIn + awriteWindow` (= 512), so 513 must trip the rejection.
 	overSeq := uint64(awriteWindow + 1)
 	enc := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(
-		gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, overSeq, rc.compressor.Encode([]byte("x"))),
+		gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, overSeq, rc.codec.Load().Encode([]byte("x"))),
 	))
 	now := time.Now().UTC()
 	resp := s.proxyAgentWrite(sessionAwriteArgs(cid, rc.sessionKey, overSeq, []string{enc}), now)
@@ -4995,7 +4998,7 @@ func TestApplyReadAckReleasesChunks(t *testing.T) {
 	rc.outboundPlainBytes = 600
 	rc.readAck = 0
 
-	rc.applyReadAck(2)
+	rc.applyReadAck(2, time.Now())
 
 	remaining := len(rc.outbound)
 	bytes := rc.outboundPlainBytes
@@ -5025,7 +5028,7 @@ func TestApplyReadAckIdempotent(t *testing.T) {
 	rc.outboundPlainBytes = 50
 	rc.readAck = 3
 
-	rc.applyReadAck(2) // lower than current — no-op
+	rc.applyReadAck(2, time.Now()) // lower than current — no-op
 	remaining := len(rc.outbound)
 	rc.mu.Unlock()
 
@@ -5044,7 +5047,7 @@ func TestApplyReadAckNegativeBytesCorrection(t *testing.T) {
 	}
 	rc.outboundPlainBytes = 50
 	rc.readAck = 0
-	rc.applyReadAck(1)
+	rc.applyReadAck(1, time.Now())
 	got := rc.outboundPlainBytes
 	rc.mu.Unlock()
 

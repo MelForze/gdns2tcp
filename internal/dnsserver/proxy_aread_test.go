@@ -28,7 +28,7 @@ func decodeAreadData(rc *reverseConn, resp []string, seq uint64) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	return rc.compressor.Decode(pt)
+	return rc.codec.Load().Decode(pt)
 }
 
 // TestAreadDuplicateNonceReturnsCachedResponse guards audit F-4: a legacy

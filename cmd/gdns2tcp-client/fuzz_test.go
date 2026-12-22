@@ -76,7 +76,7 @@ func FuzzParseTXTResponse(f *testing.F) {
 				t.Fatalf("parseTXTResponse panicked on resp=%x id=%d: %v", resp, id, r)
 			}
 		}()
-		_, _ = parseTXTResponse(resp, id)
+		_, _ = parseTXTResponse(resp, id, "probe.test.example.com")
 	})
 }
 

@@ -73,22 +73,24 @@ type config struct {
 	shardRotor       *atomic.Uint64
 	domainErr        error
 
-	mode             string
-	pass             string
-	inFile           string
-	outFile          string
-	filename         string
-	dnsServer        string
-	dnsPort          string
-	chunkSize        int
-	retries          int
-	maxDownloadBytes int64
-	tcp              bool
-	parallelism      int
-	batch            int
-	noResume         bool
-	cacheDir         string
-	modeCount        int
+	mode              string
+	pass              string
+	inFile            string
+	outFile           string
+	filename          string
+	dnsServer         string
+	dnsPort           string
+	chunkSize         int
+	retries           int
+	maxDownloadBytes  int64
+	tcp               bool
+	udpOnly           bool
+	noProgressTimeout time.Duration
+	parallelism       int
+	batch             int
+	noResume          bool
+	cacheDir          string
+	modeCount         int
 
 	listMode     bool
 	uploadFile   string
@@ -101,6 +103,7 @@ type txtResolver struct {
 	port    string
 	retries int
 	useTCP  bool
+	udpOnly bool
 	timeout time.Duration
 
 	poolMu  sync.Mutex
@@ -233,6 +236,12 @@ func main() {
 // present. It is called once by run() before any network activity, so the
 // user receives a clear error message without waiting for DNS.
 func validateConfig(cfg config) error {
+	if cfg.noProgressTimeout < 0 {
+		return errors.New("no-progress timeout must be positive")
+	}
+	if cfg.tcp && cfg.udpOnly {
+		return errors.New("-tcp and -udp-only cannot be combined")
+	}
 	if cfg.domainErr != nil {
 		return cfg.domainErr
 	}
@@ -273,10 +282,13 @@ func runClient(cfg config) error {
 	if err := validateConfig(cfg); err != nil {
 		return err
 	}
-	if cfg.tcp && cfg.dnsServer == "" {
+	if cfg.tcp && cfg.udpOnly {
+		return errors.New("-tcp and -udp-only cannot be combined")
+	}
+	if (cfg.tcp || cfg.udpOnly) && cfg.dnsServer == "" {
 		server, err := systemResolverAddress()
 		if err != nil {
-			return fmt.Errorf("-tcp needs a discoverable system DNS server; pass -dns-server explicitly: %w", err)
+			return fmt.Errorf("selected transport needs a discoverable system DNS server; pass -dns-server explicitly: %w", err)
 		}
 		cfg.dnsServer = server
 	}
@@ -288,11 +300,12 @@ func runClient(cfg config) error {
 		port:    cfg.dnsPort,
 		retries: cfg.retries,
 		useTCP:  cfg.tcp,
+		udpOnly: cfg.udpOnly,
 		timeout: 5 * time.Second,
 	}
 	defer func() { resolver.close() }()
 	encoding, probeErr := testConnectionSharded(resolver, cfg)
-	if !cfg.tcp && errors.Is(probeErr, errDNSResponseTruncated) {
+	if !cfg.tcp && !cfg.udpOnly && errors.Is(probeErr, errDNSResponseTruncated) {
 		server := cfg.dnsServer
 		if strings.TrimSpace(server) == "" {
 			var err error
@@ -361,7 +374,9 @@ func parseFlags() config {
 	flag.IntVar(&cfg.retries, "retries", 3, "DNS query attempts before failing")
 	flag.Int64Var(&cfg.maxDownloadBytes, "max-download-bytes", defaultMaxDownloadBytes, "maximum decompressed download size")
 	flag.BoolVar(&cfg.tcp, "tcp", false, "use TCP instead of UDP for DNS queries")
-	flag.IntVar(&cfg.parallelism, "parallelism", defaultDownloadParallelism, "concurrent DNS queries during download and upload (1-128)")
+	flag.BoolVar(&cfg.udpOnly, "udp-only", false, "use UDP without automatic TCP fallback")
+	flag.DurationVar(&cfg.noProgressTimeout, "no-progress-timeout", 60*time.Second, "abort download after this long without verified payload progress")
+	flag.IntVar(&cfg.parallelism, "parallelism", defaultDownloadParallelism, "maximum concurrent DNS queries during download and upload (1-128; downloads adapt to path conditions)")
 	flag.IntVar(&cfg.batch, "batch", defaultDownloadBatch, "chunks per DNS response when downloading (1-32; 1 disables batching)")
 	flag.BoolVar(&cfg.noResume, "no-resume", false, "disable resume from local cache and always fetch all chunks")
 	flag.StringVar(&cfg.cacheDir, "cache-dir", "", "download resume cache directory (default: OS user cache)")
@@ -455,6 +470,7 @@ func installUsage() {
 						{Names: "-dns-server, -ds <ip>", Description: "DNS server address; empty uses the system resolver"},
 						{Names: "-dns-port, -dp <port>", Description: "DNS server port (default " + defaultDNSPort + ")"},
 						{Names: "-tcp", Description: "use TCP instead of UDP for DNS queries"},
+						{Names: "-udp-only", Description: "use UDP without automatic TCP fallback; cannot combine with -tcp"},
 						{Names: "-retries <n>", Description: "DNS query attempts before failing (default 3)"},
 					},
 				},
@@ -469,8 +485,9 @@ func installUsage() {
 					Flags: []clihelp.Flag{
 						{Names: "-out <path>", Description: "local output path; default is the remote filename"},
 						{Names: "-max-download-bytes <n>", Description: fmt.Sprintf("maximum decompressed download size (default %d)", defaultMaxDownloadBytes)},
-						{Names: "-parallelism <n>", Description: fmt.Sprintf("concurrent DNS queries for download and upload, 1-%d (default %d)", maxDownloadParallelism, defaultDownloadParallelism)},
-						{Names: "-batch <n>", Description: fmt.Sprintf("chunks per download DNS response, 1-%d; 1 disables batching (default %d)", maxDownloadBatch, defaultDownloadBatch)},
+						{Names: "-parallelism <n>", Description: fmt.Sprintf("maximum concurrent DNS queries for download and upload, 1-%d; downloads adapt to path conditions (default %d)", maxDownloadParallelism, defaultDownloadParallelism)},
+						{Names: "-batch <n>", Description: fmt.Sprintf("maximum chunks per download DNS response, 1-%d; UDP shrinks on size failures (default %d)", maxDownloadBatch, defaultDownloadBatch)},
+						{Names: "-no-progress-timeout <duration>", Description: "download timeout without verified payload progress (default 60s)"},
 						{Names: "-no-resume", Description: "ignore local resume cache and fetch all chunks again"},
 						{Names: "-cache-dir <dir>", Description: "resume spool cache; default is OS user cache (1 GiB / 7 days)"},
 					},
@@ -498,6 +515,14 @@ func (r *txtResolver) query(name string) (string, error) {
 }
 
 func (r *txtResolver) queryNames(names []string) (string, error) {
+	return r.queryNamesControlled(names, nil)
+}
+
+func (r *txtResolver) queryNamesControlled(names []string, control *downloadControl) (string, error) {
+	return r.queryNamesContext(context.Background(), names, control)
+}
+
+func (r *txtResolver) queryNamesContext(ctx context.Context, names []string, control *downloadControl) (string, error) {
 	if len(names) == 0 || strings.TrimSpace(names[0]) == "" {
 		return "", errors.New("empty DNS query name")
 	}
@@ -508,20 +533,51 @@ func (r *txtResolver) queryNames(names []string) (string, error) {
 
 	var lastErr error
 	for attempt := 1; attempt <= retries; attempt++ {
+		if ctx.Err() != nil {
+			return "", context.Cause(ctx)
+		}
 		name := names[(attempt-1)%len(names)]
-		value, err := r.queryOnce(name)
+		if control != nil && !control.limiter.acquire() {
+			return "", errResolverClosed
+		}
+		started := time.Now()
+		value, err := r.queryOnceContext(ctx, name)
+		if control != nil {
+			control.observe(time.Now(), time.Since(started), err)
+			control.limiter.release()
+		}
 		if err == nil {
 			return value, nil
 		}
 		lastErr = err
+		if ctx.Err() != nil {
+			return "", context.Cause(ctx)
+		}
 		if attempt < retries {
-			time.Sleep(time.Duration(attempt) * retryBackoff)
+			delay := time.Duration(attempt) * retryBackoff
+			if control != nil {
+				delay = downloadRetryDelay(attempt)
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", context.Cause(ctx)
+			case <-timer.C:
+			}
 		}
 	}
 	return "", lastErr
 }
 
 func (r *txtResolver) queryOnce(name string) (string, error) {
+	return r.queryOnceContext(context.Background(), name)
+}
+
+func (r *txtResolver) queryOnceContext(parent context.Context, name string) (string, error) {
+	if err := parent.Err(); err != nil {
+		return "", err
+	}
 	if r.isClosed() {
 		return "", errResolverClosed
 	}
@@ -529,11 +585,18 @@ func (r *txtResolver) queryOnce(name string) (string, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
+	if deadline, ok := parent.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return "", context.DeadlineExceeded
+		}
+		timeout = min(timeout, remaining)
+	}
 	if strings.TrimSpace(r.server) == "" {
 		if r.port != "" && r.port != defaultDNSPort {
 			return "", errors.New("dns-server is required when dns-port is not 53")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
 		values, err := net.DefaultResolver.LookupTXT(ctx, fqdn(name))
 		if err != nil {
@@ -564,7 +627,7 @@ func (r *txtResolver) queryOnce(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	value, err := parseTXTResponse(resp, binary.BigEndian.Uint16(q[:2]))
+	value, err := parseTXTResponse(resp, binary.BigEndian.Uint16(q[:2]), name)
 	if releaseUDP != nil {
 		// The parsed value is a fresh string; the pooled scratch
 		// buffer behind resp is dead from here on (including the
@@ -572,18 +635,25 @@ func (r *txtResolver) queryOnce(name string) (string, error) {
 		// TCP response).
 		releaseUDP()
 	}
-	if err != nil && !r.useTCP && errors.Is(err, errDNSResponseTruncated) {
+	if err != nil && !r.useTCP && !r.udpOnly && errors.Is(err, errDNSResponseTruncated) {
 		// Per-query TCP fallback: a UDP reply carrying TC=1 mid-transfer
 		// (recursive-resolver reply caps like unbound's max-udp-size,
 		// finding-6-style middleboxes) used to fail the whole transfer.
 		// Retry the same query over DNS-over-TCP once before giving up —
 		// the pool is kept for the resolver lifetime so subsequent
 		// truncated queries reuse the established connection.
+		if deadline, ok := parent.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return "", context.DeadlineExceeded
+			}
+			timeout = min(timeout, remaining)
+		}
 		resp, err = r.exchangeTCP(addr, q, timeout)
 		if err != nil {
-			return "", err
+			return "", errors.Join(errDNSResponseTruncated, err)
 		}
-		value, err = parseTXTResponse(resp, binary.BigEndian.Uint16(q[:2]))
+		value, err = parseTXTResponse(resp, binary.BigEndian.Uint16(q[:2]), name)
 	}
 	if err != nil {
 		return "", fmt.Errorf("%w for %s", err, name)
@@ -688,7 +758,13 @@ func uploadFile(resolver *txtResolver, cfg config) error {
 	// unexpected answer keeps the classic gzip pipeline, so old servers
 	// (which answer base32 to the EnCoDiNgZstd probe) simply keep working.
 	useZstd := false
-	if value, zerr := resolver.query("EnCoDiNgZstd.test." + cfg.longestBudgetDomain()); zerr == nil && value == "zstd-ok" {
+	if strings.TrimSpace(resolver.server) == "" {
+		// LookupTXT validates names before sending them. The +zstd marker
+		// and base64 labels with leading/trailing '-' are rejected locally,
+		// even though they are legal on the raw DNS wire. Classic base32 +
+		// gzip keeps every native-resolver query a valid domain name.
+		encoding = "base32"
+	} else if value, zerr := resolver.query("EnCoDiNgZstd.test." + cfg.longestBudgetDomain()); zerr == nil && value == "zstd-ok" {
 		useZstd = true
 	}
 
@@ -949,6 +1025,8 @@ func downloadFile(resolver *txtResolver, cfg config) error {
 		return err
 	}
 
+	progress := newDownloadProgress(resolver, nil, cfg.noProgressTimeout)
+	defer progress.stop()
 	sid, err := protocol.NewSID()
 	if err != nil {
 		return err
@@ -962,9 +1040,11 @@ func downloadFile(resolver *txtResolver, cfg config) error {
 	if longest := longestNameLen(initNames); longest > 253 {
 		return fmt.Errorf("DNS download init name is %d characters (limit 253); use a shorter filename or domain", longest)
 	}
-	chunkCountText, err := resolver.queryNames(initNames)
+	initCtx, initCancel := progress.queryContext()
+	chunkCountText, err := resolver.queryNamesContext(initCtx, initNames, nil)
+	initCancel()
 	if err != nil {
-		return err
+		return progress.failure(err)
 	}
 	chunkCount, err := strconv.Atoi(chunkCountText)
 	if err != nil || chunkCount <= 0 {
@@ -975,13 +1055,17 @@ func downloadFile(resolver *txtResolver, cfg config) error {
 	if batchSize < 1 {
 		batchSize = defaultDownloadBatch
 	}
-	parallelism := cfg.parallelism
-	if parallelism < 1 {
-		parallelism = defaultDownloadParallelism
+	if batchSize > maxDownloadBatch {
+		return errors.New("download batch exceeds 32 chunks")
 	}
-	sourceSHA256, encodedSize, ok := fetchDownloadSourceSHA256(resolver, cfg, sid, chunkCount)
+	metaCtx, metaCancel := progress.queryContext()
+	sourceSHA256, encodedSize, ok := fetchDownloadSourceSHA256Context(metaCtx, resolver, cfg, sid, chunkCount)
+	metaCancel()
 	if !ok {
-		return errors.New("download metadata is unavailable or malformed")
+		if cause := context.Cause(progress.ctx); cause != nil {
+			return cause
+		}
+		return progress.failure(errors.New("download metadata is unavailable or malformed"))
 	}
 	if err := validateDownloadShape(chunkCount, batchSize, encodedSize, cfg.maxDownloadBytes); err != nil {
 		return err
@@ -1000,11 +1084,11 @@ func downloadFile(resolver *txtResolver, cfg config) error {
 		cacheRoot = temporaryCacheRoot
 	}
 	cache := newResumeCache(cacheRoot, cfg.domain, cfg.filename, true)
-	if err := cache.acquireLock(); err != nil {
+	if err := cache.acquireLockContext(progress.ctx); err != nil {
 		return err
 	}
 	defer cache.close()
-	if err := cache.acquireQuotaLock(); err != nil {
+	if err := cache.acquireQuotaLockContext(progress.ctx); err != nil {
 		return err
 	}
 	if temporaryCacheRoot == "" {
@@ -1025,61 +1109,11 @@ func downloadFile(resolver *txtResolver, cfg config) error {
 		return fmt.Errorf("release download resume quota lock: %w", quotaErr)
 	}
 	usedCachedBatches := len(completed) > 0 && temporaryCacheRoot == ""
-	var completedChunks int64
-	for k := range completed {
-		from := k * batchSize
-		count := batchSize
-		if from+count > chunkCount {
-			count = chunkCount - from
-		}
-		atomic.AddInt64(&completedChunks, int64(count))
-	}
-
-	sem := make(chan struct{}, parallelism)
-	batchErrors := make([]error, nBatches)
-	var wg sync.WaitGroup
 	pb := newProgressBar("downloading", chunkCount, codec.TXTChunkSize)
-	if initial := int(atomic.LoadInt64(&completedChunks)); initial > 0 {
-		pb.render(initial)
+	if err := transferDownload(resolver, cfg, cache, sid, completed, pb, progress); err != nil {
+		return err
 	}
-	for k := 0; k < nBatches; k++ {
-		if _, done := completed[k]; done {
-			continue
-		}
-		k := k
-		from := k * batchSize
-		count := batchSize
-		if from+count > chunkCount {
-			count = chunkCount - from
-		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			var names []string
-			if batchSize == 1 {
-				names = authenticatedNames(cfg, "d", []string{sid, strconv.Itoa(from)})
-			} else {
-				names = authenticatedNames(cfg, "db", []string{sid, strconv.Itoa(from), strconv.Itoa(count)})
-			}
-			data, queryErr := resolver.queryNames(names)
-			if queryErr == nil {
-				queryErr = cache.saveBatch(k, from, count, data)
-			}
-			batchErrors[k] = queryErr
-			if queryErr == nil {
-				n := atomic.AddInt64(&completedChunks, int64(count))
-				pb.render(int(n))
-			}
-		}()
-	}
-	wg.Wait()
-	pb.finish(int(atomic.LoadInt64(&completedChunks)))
-	for k, batchErr := range batchErrors {
-		if batchErr != nil {
-			return fmt.Errorf("batch starting at chunk %d: %w", k*batchSize, batchErr)
-		}
-	}
+	progress.stop()
 	if err := cache.sync(); err != nil {
 		return fmt.Errorf("sync download spool: %w", err)
 	}
@@ -1112,8 +1146,8 @@ func downloadFile(resolver *txtResolver, cfg config) error {
 	return nil
 }
 
-func fetchDownloadSourceSHA256(resolver *txtResolver, cfg config, sid string, chunkCount int) (string, int64, bool) {
-	resp, err := resolver.queryNames(authenticatedNames(cfg, "dmeta", []string{sid}))
+func fetchDownloadSourceSHA256Context(ctx context.Context, resolver *txtResolver, cfg config, sid string, chunkCount int) (string, int64, bool) {
+	resp, err := resolver.queryNamesContext(ctx, authenticatedNames(cfg, "dmeta", []string{sid}), nil)
 	if err != nil {
 		return "", 0, false
 	}

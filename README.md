@@ -2,17 +2,17 @@
 
 DNS tunnel that moves files and proxies TCP traffic through TXT records.
 
-- **File transfer** — upload / download files up to 32 / 256 MiB
+- **File transfer** — upload / download files up to 33.55 / 268.44 MB
 - **Client self-distribution** — server serves its own client binaries via DNS, no pre-installed tooling required
 - **Reverse SOCKS5** — agent inside a private network polls the server; operator connects to the server's SOCKS5 port and exits from the agent
 
-All payloads are gzip + AES-256-CBC (PBKDF2-SHA256, 100 k iter) with HMAC-SHA256.
+Payloads use gzip or negotiated zstd, then AES-256-CBC (PBKDF2-SHA256, 100 k iter) with HMAC-SHA256.
 Every DNS query carries a per-minute HMAC token.
 
 | Component | Platform | Notes |
 |---|---|---|
 | `gdns2tcp` | Linux, macOS | Authoritative DNS server |
-| `gdns2tcp-client` | Linux, macOS, Windows | ~3 MB, static, no CGO |
+| `gdns2tcp-client` | Linux, macOS, Windows | ~4 MB, static, no CGO |
 | `gdns2tcp-client.ps1` | Windows (PS 5.1+) | Single self-contained script, no .exe needed |
 | `gdns2tcp-client-proxy` | Linux, macOS, Windows | Reverse SOCKS5 agent |
 
@@ -20,93 +20,91 @@ Every DNS query carries a per-minute HMAC token.
 
 ## Throughput
 
-10 MiB end-to-end transfers, incompressible random fixture, every
-transfer SHA256-verified.
+### VPS benchmark (2026-10-25)
 
-### Live VPS deployment benchmark (2026-10-19, RTT 3.2 ms)
+One matrix for **`-ds <VPS IP>` versus omitting `-ds`**, with and without
+`-tcp`. The server is on a separate VPS; clients run on an external Linux
+host and its Windows VM. All executable builds are amd64.
+**1 MB = 1,000,000 bytes.** Each successful cell shows **MB/s (elapsed seconds)**,
+using complete, size- and SHA-256-verified payloads. Failed or incomplete
+transfers have no throughput value.
 
-Live authoritative deployment (delegated NS → the VPS, current
-code). Recursion rows go through 1.1.1.1 (real resolver caps, per-query
-TC→TCP fallback active):
+The port **53** comparison uses the deployed domain, warm server spool,
+default client settings and no local download resume: files are **10 MB down /
+1 MB up**, SOCKS comparison streams **0.1 MB each way**. The clearly marked **15354 reference**
+rows retain the previous large-transfer checks: files **100 MB / 10 MB**, SOCKS
+**10 MB / 10 MB**. Compare modes with the same payload sizes and port.
 
-| Direction | Path | Elapsed | Throughput | vs pre-optimization |
-| --- | --- | --- | --- | --- |
-| Download | UDP direct | 6.90s | 12.2 Mbps | ×1.2 |
-| Download | TCP direct (warm server cache) | 0.64s | 131 Mbps | — |
-| Download | UDP via 1.1.1.1 | 19.11s | 4.39 Mbps | **×10.4** |
-| Download | TCP via 1.1.1.1 | 12.24s | 6.85 Mbps | ×2.4 |
-| Upload | UDP direct | 46.82s | 1.79 Mbps | **×7.2** |
-| Upload | TCP direct | 7.49s | 11.20 Mbps | **×21.5** |
-| Upload | UDP via 1.1.1.1 | 230.84s | 0.36 Mbps | ×1.4 (rate-limited by 1.1.1.1) |
-| Upload | TCP via 1.1.1.1 | 209.92s | 0.40 Mbps | ≈1 (1.1.1.1 TCP-limited) |
-| SOCKS5 echo | agent in `-tcp` mode | 165.68s | 1.01 Mbps bidir | ≈1 |
+| Client / runtime | DNS flags | Requested DNS | DL / UL, MB | Download MB/s (s) | Upload MB/s (s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Go CLI · Linux amd64 | `-ds VPS` | UDP* | 10 / 1 | DNS timeout | DNS timeout |
+| Go CLI · Linux amd64 | `-ds VPS` | TCP | 10 / 1 | SERVFAIL (58.82 s) | SERVFAIL (14.59 s) |
+| Go CLI · Linux amd64 | `-ds` omitted | UDP* | 10 / 1 | DNS error (179.57 s) | DNS error (25.62 s) |
+| Go CLI · Linux amd64 | `-ds` omitted | TCP | 10 / 1 | SERVFAIL (87.83 s) | 0.0315 (31.72) |
+| Go CLI · Linux amd64 · reference | `-ds VPS -dp 15354` | TCP | 100 / 10 | 0.7976 (125.37) | 0.0418 (239.03) |
+| Go EXE · Windows amd64 | `-ds VPS` | UDP* | 10 / 1 | Timeout (>600 s) | 0.0244 (40.95) |
+| Go EXE · Windows amd64 | `-ds VPS` | TCP | 10 / 1 | 0.1672 (59.83) | 0.0255 (39.17) |
+| Go EXE · Windows amd64 | `-ds` omitted | UDP* | 10 / 1 | SERVFAIL (345.05 s) | 0.0171 (58.53) |
+| Go EXE · Windows amd64 | `-ds` omitted | TCP | 10 / 1 | 0.1103 (90.65) | 0.0118 (84.43) |
+| Go EXE · Windows amd64 · reference | `-ds VPS -dp 15354` | TCP | 100 / 10 | 0.5356 (186.72) | 0.0330 (302.58) |
+| PS1 · Windows 5.1 | `-ds VPS` | UDP* | 10 / 1 | Timeout (108.85 s) | 0.0107 (93.34) |
+| PS1 · Windows 5.1 | `-ds VPS` | TCP | 10 / 1 | 0.0773 (129.31) | 0.0121 (82.59) |
+| PS1 · Windows 5.1 | `-ds` omitted | UDP* | 10 / 1 | 0.0288 (347.36) | 0.0115 (87.27) |
+| PS1 · Windows 5.1 | `-ds` omitted | TCP | 10 / 1 | 0.0730 (137.01) | 0.0069 (145.02) |
+| PS1 · Windows 5.1 · reference | `-ds VPS -dp 15354` | TCP | 100 / 10 | 0.1871 (534.59) | 0.0164 (609.36) |
+| SOCKS · Linux amd64 | `-ds VPS` | UDP* | 0.1 / 0.1 | DNS timeout | DNS timeout |
+| SOCKS · Linux amd64 | `-ds VPS` | TCP | 0.1 / 0.1 | 0.0037 (26.75) | 0.0158 (6.35) |
+| SOCKS · Linux amd64 | `-ds` omitted | UDP* | 0.1 / 0.1 | 0.0054 (18.47) | 0.0207 (4.83) |
+| SOCKS · Linux amd64 | `-ds` omitted | TCP | 0.1 / 0.1 | 0.0034 (29.71) | Timeout (62.41 s) |
+| SOCKS · Linux amd64 · reference | `-ds VPS -dp 15354` | TCP | 10 / 10 | 0.0169 (592.99) | 0.2695 (37.11) |
+| SOCKS · Windows amd64 | `-ds VPS` | UDP* | 0.1 / 0.1 | 0.0045 (22.03) | Timeout (29.51 s) |
+| SOCKS · Windows amd64 | `-ds VPS` | TCP | 0.1 / 0.1 | 0.0036 (27.60) | 0.0147 (6.80) |
+| SOCKS · Windows amd64 | `-ds` omitted | UDP* | 0.1 / 0.1 | 0.0052 (19.39) | TC=1 (6.37 s) |
+| SOCKS · Windows amd64 | `-ds` omitted | TCP | 0.1 / 0.1 | 0.0040 (25.26) | 0.0205 (4.87) |
+| SOCKS · Windows amd64 · reference | `-ds VPS -dp 15354` | TCP | 10 / 10 | 0.0118 (850.60) | 0.1752 (57.06) |
 
-All SHA256-verified. SOCKS echo runs the agent in `-tcp` mode — the
-agent's UDP transport lacks the per-query TC→TCP fallback the file
-client has (roadmap item M4/N-series).
+* `-ds VPS` always means the VPS address. Without it, file clients use the
+  OS DNS configuration; SOCKS agents try delegation discovery first and then
+  fall back to the OS resolver. The port 53 rows use the default DNS port.
+* **UDP\*** means `-tcp` was omitted. Go file clients and system DNS APIs can retry a
+  truncated response over TCP. A logged whole-agent promotion is shown as
+  **UDP → TCP**. The agent has no per-query data fallback; neither does
+  PS1 with explicit `-ds`.
+* On the Linux host, external TCP/53 responses carried `RA`, while the VPS
+  itself returned `AA`; failures on that route include intermediate DNS
+  `SERVFAIL`. A successful small probe is not a successful file transfer.
+* Windows uses QEMU **TCG**, 6 virtual CPUs / 6442 MB RAM, Windows 10 build
+  19044 and PowerShell 5.1. Results include software CPU emulation. Its DNS
+  comparison uses the adapter's DHCP DNS configuration.
+* Go's native DNS upload now uses hostname-safe **base32 + gzip**, fixing
+  local rejection of `+zstd` and base64 labels. The affected native upload
+  cells are repeated with the fix; other code paths retain their measurements.
+* A separate Windows UDP check with **batch 1** completed **1 MB in 28.62 s**
+  with SHA-256 verified. It does not replace the default batch-14 timeout rows.
 
-### Pre-optimization baseline (old build, ~50 ms RTT VPS)
-
-| Client                        | Direction | DNS                  | Size   | Elapsed  | Throughput |
-| ----------------------------- | --------- | -------------------- | ------ | -------- | ---------- |
-| `gdns2tcp-client`             | Download  | UDP direct           | 10 MiB |    8.19s |  9.77 Mbps |
-| `gdns2tcp-client`             | Download  | TCP direct           | 10 MiB |    8.76s |  9.13 Mbps |
-| `gdns2tcp-client`             | Download  | UDP public resolver¹ | 10 MiB |  191.13s |  0.42 Mbps |
-| `gdns2tcp-client`             | Download  | TCP public resolver  | 10 MiB |   27.58s |  2.90 Mbps |
-| `gdns2tcp-client`             | Upload    | UDP direct           | 10 MiB |  317.88s |  0.25 Mbps |
-| `gdns2tcp-client`             | Upload    | TCP direct           | 10 MiB |  153.35s |  0.52 Mbps |
-| `gdns2tcp-client`             | Upload    | UDP public resolver  | 10 MiB |  322.48s |  0.25 Mbps |
-| `gdns2tcp-client`             | Upload    | TCP public resolver  | 10 MiB |  196.28s |  0.41 Mbps |
-| `gdns2tcp-client.ps1`         | Download  | UDP direct           | 10 MiB |   11.02s |  7.26 Mbps |
-| `gdns2tcp-client.ps1`         | Download  | TCP direct           | 10 MiB |   13.31s |  6.01 Mbps |
-| `gdns2tcp-client.ps1`         | Upload    | UDP direct           | 10 MiB |  207.67s |  0.39 Mbps |
-| `gdns2tcp-client.ps1`         | Upload    | TCP direct           | 10 MiB |  174.09s |  0.46 Mbps |
-| `gdns2tcp-client-proxy`       | Download  | UDP direct           | 10 MiB |   78.28s |  1.02 Mbps |
-| `gdns2tcp-client-proxy`       | Download  | TCP direct           | 10 MiB |  221.35s |  0.36 Mbps |
-
-- **Direct** — `-ds` points at the authoritative server IP, bypassing recursion.
-  **Public resolver** — queries go through 1.1.1.1; most resolvers rate-limit bulk TXT lookups. TCP is ~2–6× faster than UDP through public resolvers.
-- ¹ Through recursion, UDP replies are capped by the resolver's `max-udp-size`
-  (1232 by default on unbound → `-batch 1`…`4` works; `max-udp-size 4096` →
-  batch ≤ 14), and oversized batches are answered with TC — use `-tcp`, which
-  is size-safe at any batch. Direct UDP (`-ds`) is bounded by the client's
-  4096-byte EDNS0 window; batches larger than ~16 are answered with TC=1 as
-  well.
-- Downloads use 64 parallel workers × 14-chunk batches (`-parallelism`, `-batch`). Uploads use up to 64 adaptive workers — an error-rate controller scales concurrency down under resolver rate limiting and each chunk is retried with backoff — one chunk per query, out-of-order delivery.
-- **Proxy** rows are curl through the reverse-SOCKS5 tunnel (operator → server:9050 → DNS → agent → target).
-
-### Current code (loopback benchmark)
-
-The VPS table above predates the optimization pass (per-query buffer
-pools, persistent UDP sockets, adaptive upload parallelism, zstd
-negotiation, per-query TC→TCP fallback, server-side cache batching). The
-opt-in `bench_e2e` harness over loopback (0 ms RTT, 8-core Linux) currently
-measures:
-
-| Suite | Config | Throughput |
-| --- | --- | --- |
-| File download | 100 MiB, UDP direct | 89–125 Mbps (cold → warm) |
-| File upload | 100 MiB, UDP direct | 16–22 Mbps (QNAME-bound by design) |
-| Reverse SOCKS5 echo | 100 MiB, UDP DNS | 92.96 Mbps |
-| Reverse SOCKS5 echo | 100 MiB, TCP DNS | 21.57 Mbps |
-
-100 MiB downloads peak at 26.7 MB RSS (streaming spool design). Full
-measurement history and methodology:
-`audit-artifacts/GDNS2TCP_OPTIMIZATION_REPORT.md`. Reproduce with:
-
-```
-go test -tags bench_e2e -run 'TestThroughputMatrix|TestReverseSocksThroughput' \
-    -v -timeout 30m ./cmd/gdns2tcp-client ./cmd/gdns2tcp-client-proxy
-```
+Methodology, errors and build identities: [DNS path matrix report](audit-artifacts/VPS_DNS_MATRIX_2026-10-25.md).
+Previous large-file measurements: [100 MB client report](audit-artifacts/VPS_CLIENT_BENCHMARK_2026-10-25.md).
 
 ### Client capability matrix
 
 | Feature | `gdns2tcp-client` (Go) | `gdns2tcp-client.ps1` |
 | --- | --- | --- |
-| Transfer compression | gzip or zstd (negotiated per transfer) | gzip |
-| Per-query TC→TCP fallback | yes | WinDNS-managed |
-| Chunk-level retry + adaptive upload parallelism | yes | static |
+| Transfer compression | gzip with native DNS; gzip/zstd with raw DNS | gzip |
+| Per-query TC→TCP fallback | yes | system WinDNS path only; explicit `-DnsServer` has none |
+| Chunk-level retry + adaptive upload/download parallelism | yes | static |
 | Binary client bootstrap over DNS | yes (served by `-clients-dir`) | yes |
+
+Go downloads treat `-parallelism` as a ceiling: they start with up to eight
+concurrent DNS attempts, reduce concurrency on high error rates or inflated RTT,
+and double the limit on clean startup windows. After the first congestion event,
+growth pauses for five seconds and then resumes in smaller steps.
+Retry pauses include jitter; attempts release their concurrency
+slot before waiting. The existing budget remains up to three batch rounds,
+each with `-retries` DNS attempts. PS1 retains static concurrency.
+
+The matrix above predates adaptive download concurrency and remains a baseline.
+New VPS comparisons, including 100 MB downloads and a controlled overloaded DNS
+path: [adaptive download report](audit-artifacts/ADAPTIVE_DOWNLOAD_2026-10-25.md).
 
 ---
 
@@ -291,9 +289,9 @@ The Go client accepts the same CSV form in its `-domain` flag; the PowerShell cl
 
 | Parameter | Default | Flag |
 |---|---|---|
-| Max upload size | 32 MiB | `-max-upload-bytes` |
-| Max download source | 256 MiB | `-max-download-bytes` |
-| Server cache | 1 GiB, 24 h TTL | `-cache-max-bytes`, `-cache-ttl` |
+| Max upload size | 33.55 MB | `-max-upload-bytes` |
+| Max download source | 268.44 MB | `-max-download-bytes` |
+| Server cache | 1073.74 MB, 24 h TTL | `-cache-max-bytes`, `-cache-ttl` |
 
 Downloads are compressed and encrypted as streaming disk spools — neither
 side holds the full transfer in RAM. The Go client resumes incomplete

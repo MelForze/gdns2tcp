@@ -160,7 +160,7 @@ func discoverAuthoritativeDNSWithBackend(parentCtx context.Context, cfg config, 
 		}
 
 		for _, parentEndpoint := range parentEndpoints {
-			response, queryErr := queryDelegation(ctx, backend, parentEndpoint.ip.String(), domain)
+			response, queryErr := queryDelegationPolicy(ctx, backend, parentEndpoint.ip.String(), domain, cfg.udpOnly)
 			if queryErr != nil {
 				lastErr = fmt.Errorf("query %s (%s) for %s delegation: %w", parentEndpoint.name, parentEndpoint.ip, domain, queryErr)
 				continue
@@ -345,6 +345,9 @@ func canonicalDNSName(name string) string {
 // are retried over TCP because this traffic is only bootstrap traffic; the
 // selected tunnel transport is validated independently below.
 func queryDelegation(ctx context.Context, backend dnsDiscoveryBackend, server, target string) (*dns.Msg, error) {
+	return queryDelegationPolicy(ctx, backend, server, target, false)
+}
+func queryDelegationPolicy(ctx context.Context, backend dnsDiscoveryBackend, server, target string, udpOnly bool) (*dns.Msg, error) {
 	request := new(dns.Msg)
 	request.SetQuestion(dns.Fqdn(target), dns.TypeNS)
 	request.RecursionDesired = false
@@ -353,6 +356,12 @@ func queryDelegation(ctx context.Context, backend dnsDiscoveryBackend, server, t
 	udpResponse, udpErr := discoveryExchange(ctx, backend, "udp", address, request)
 	if udpErr == nil && udpResponse != nil && !udpResponse.Truncated {
 		return udpResponse, nil
+	}
+	if udpOnly {
+		if udpErr != nil {
+			return nil, udpErr
+		}
+		return nil, errDNSResponseTruncated
 	}
 	tcpResponse, tcpErr := discoveryExchange(ctx, backend, "tcp", address, request)
 	if tcpErr == nil && tcpResponse != nil && !tcpResponse.Truncated {
@@ -423,6 +432,9 @@ func validateAuthoritativeCandidate(ctx context.Context, backend dnsDiscoveryBac
 	}
 	if !truncated {
 		return false, nil
+	}
+	if cfg.udpOnly {
+		return false, errDNSResponseTruncated
 	}
 	tcpTruncated, err := validateAll("tcp")
 	if err != nil {

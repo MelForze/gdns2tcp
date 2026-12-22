@@ -24,6 +24,15 @@ import (
 
 // startEmbeddedServer fires up an in-process gdns2tcp DNS server with the
 // reverse SOCKS5 listener wired in. Returns the DNS and SOCKS5 addresses.
+// testServerLogger routes the embedded server's log to stderr when
+// GDNS2TCP_TEST_SRVLOG=1 (drill-down aid for repro runs), else discards.
+func testServerLogger() *stdlog.Logger {
+	if os.Getenv("GDNS2TCP_TEST_SRVLOG") != "" {
+		return stdlog.New(os.Stderr, "[srv] ", 0)
+	}
+	return stdlog.New(io.Discard, "", 0)
+}
+
 func startEmbeddedServer(t *testing.T) (dnsIP, dnsPort, socksAddr string, secret string) {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -47,7 +56,7 @@ func startEmbeddedServer(t *testing.T) (dnsIP, dnsPort, socksAddr string, secret
 		AllowProxy:       true,
 		ProxyMaxConn:     8,
 		ProxyBufBytes:    64 * 1024,
-		Logger:           stdlog.New(io.Discard, "", 0),
+		Logger:           testServerLogger(),
 	}
 	srv, err := dnsserver.New(cfg)
 	if err != nil {
@@ -55,7 +64,7 @@ func startEmbeddedServer(t *testing.T) (dnsIP, dnsPort, socksAddr string, secret
 		_ = socksLn.Close()
 		t.Fatal(err)
 	}
-	dnsSrv := &dns.Server{PacketConn: pc, Net: "udp", Handler: srv}
+	dnsSrv := &dns.Server{UDPSize: 8192, PacketConn: pc, Net: "udp", Handler: srv}
 	var dnsWG sync.WaitGroup
 	dnsWG.Add(1)
 	go func() {
@@ -240,6 +249,31 @@ func (a *testAgent) stopAndWait(t *testing.T) {
 }
 
 // TestParseFlagsDefaults pins the agent's defaults.
+// TestTuningForCfgAxchgWorkersOverride pins that the explicit fan-out flag
+// replaces the profile's worker count while keeping reorder headroom
+// proportional, and that auto (0) keeps profile values untouched.
+func TestTuningForCfgAxchgWorkersOverride(t *testing.T) {
+	base := config{dnsPathKnown: true, tcp: true, axchgWorkers: 32}
+	got := tuningForCfg(base)
+	if got.workers != 32 || got.reorderCap != 128 {
+		t.Fatalf("override ignored: workers=%d reorderCap=%d", got.workers, got.reorderCap)
+	}
+	if got.transportPatience != recursiveTCPTuning.transportPatience {
+		t.Fatalf("override must not change patience: %v", got.transportPatience)
+	}
+	for _, c := range []config{
+		{dnsPathKnown: true, tcp: true},
+		{dnsPathKnown: true},
+		{dnsPathKnown: true, dnsAuthoritative: true, tcp: true},
+		{dnsPathKnown: true, dnsAuthoritative: true},
+	} {
+		auto := tuningForCfg(c)
+		if auto.workers <= 0 || auto.reorderCap != auto.workers*4 {
+			t.Fatalf("auto tuning broken for %+v: %+v", c, auto)
+		}
+	}
+}
+
 func TestParseFlagsDefaults(t *testing.T) {
 	saved := os.Args
 	savedFlag := flag.CommandLine
@@ -397,8 +431,8 @@ func TestAgentPollEmpty(t *testing.T) {
 	if cid != "" || target != "" {
 		t.Fatalf("expected empty result, got cid=%q target=%q", cid, target)
 	}
-	if !v2 || cfg.protocolMode.Load() != agentProtocolV2 {
-		t.Fatal("new server/new agent did not negotiate proxy protocol v2")
+	if !v2 || cfg.protocolMode.Load() != agentProtocolV5 {
+		t.Fatal("new server/new agent did not negotiate proxy protocol v5 (adict transport)")
 	}
 }
 
@@ -408,7 +442,7 @@ func startProxyTXTStub(t *testing.T, reply func(string) (string, bool)) (string,
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &dns.Server{PacketConn: pc, Net: "udp", Handler: dns.HandlerFunc(func(w dns.ResponseWriter, request *dns.Msg) {
+	server := &dns.Server{UDPSize: 8192, PacketConn: pc, Net: "udp", Handler: dns.HandlerFunc(func(w dns.ResponseWriter, request *dns.Msg) {
 		if len(request.Question) == 0 {
 			return
 		}
@@ -435,10 +469,66 @@ func startProxyTXTStub(t *testing.T, reply func(string) (string, bool)) (string,
 	return "127.0.0.1", strconv.Itoa(addr.Port)
 }
 
+// startProxyTXTStubTCP is the DNS-over-TCP twin of startProxyTXTStub with the
+// same reply callback contract ((value, respond); !respond means the stub
+// swallows the query like a stalling forwarding resolver). It pins the
+// adaptive RTO on the TCP transport, where a dropped answer used to cost the
+// fixed 5s default timeout per loss.
+func startProxyTXTStubTCP(t *testing.T, reply func(string) (string, bool)) (string, string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &dns.Server{Listener: ln, Net: "tcp", Handler: dns.HandlerFunc(func(w dns.ResponseWriter, request *dns.Msg) {
+		if len(request.Question) == 0 {
+			return
+		}
+		value, respond := reply(strings.ToLower(request.Question[0].Name))
+		if !respond {
+			return
+		}
+		response := new(dns.Msg)
+		response.SetReply(request)
+		response.Authoritative = true
+		response.Answer = []dns.RR{&dns.TXT{Hdr: dns.RR_Header{Name: request.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET}, Txt: []string{value}}}
+		_ = w.WriteMsg(response)
+	})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = server.ActivateAndServe()
+	}()
+	t.Cleanup(func() {
+		_ = server.Shutdown()
+		<-done
+	})
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "127.0.0.1", port
+}
+
 func TestAgentPollFallsBackOnlyOnExplicitMalformed(t *testing.T) {
+	var v5Queries atomic.Int32
+	var v4Queries atomic.Int32
+	var v3Queries atomic.Int32
 	var v2Queries atomic.Int32
 	var legacyQueries atomic.Int32
 	ip, port := startProxyTXTStub(t, func(name string) (string, bool) {
+		if strings.Contains(name, ".v5.") {
+			v5Queries.Add(1)
+			return "ERR malformed", true
+		}
+		if strings.Contains(name, ".v4.") {
+			v4Queries.Add(1)
+			return "ERR malformed", true
+		}
+		if strings.Contains(name, ".v3.") {
+			v3Queries.Add(1)
+			return "ERR malformed", true
+		}
 		if strings.Contains(name, ".v2.") {
 			v2Queries.Add(1)
 			return "ERR malformed", true
@@ -453,14 +543,14 @@ func TestAgentPollFallsBackOnlyOnExplicitMalformed(t *testing.T) {
 	if _, _, _, v2, err := agentPollVersioned(cfg, resolver); err != nil || v2 {
 		t.Fatalf("legacy fallback v2=%v err=%v", v2, err)
 	}
-	if mode.Load() != agentProtocolLegacy || v2Queries.Load() != 1 || legacyQueries.Load() != 1 {
-		t.Fatalf("mode=%d v2 queries=%d legacy=%d", mode.Load(), v2Queries.Load(), legacyQueries.Load())
+	if mode.Load() != agentProtocolLegacy || v5Queries.Load() != 1 || v4Queries.Load() != 1 || v3Queries.Load() != 1 || v2Queries.Load() != 1 || legacyQueries.Load() != 1 {
+		t.Fatalf("mode=%d v5=%d v4=%d v3=%d v2=%d legacy=%d", mode.Load(), v5Queries.Load(), v4Queries.Load(), v3Queries.Load(), v2Queries.Load(), legacyQueries.Load())
 	}
 	if _, _, _, v2, err := agentPollVersioned(cfg, resolver); err != nil || v2 {
 		t.Fatalf("second legacy poll v2=%v err=%v", v2, err)
 	}
-	if v2Queries.Load() != 1 || legacyQueries.Load() != 2 {
-		t.Fatalf("downgrade was not sticky: v2=%d legacy=%d", v2Queries.Load(), legacyQueries.Load())
+	if v5Queries.Load() != 1 || v4Queries.Load() != 1 || v3Queries.Load() != 1 || v2Queries.Load() != 1 || legacyQueries.Load() != 2 {
+		t.Fatalf("downgrade was not sticky: v5=%d v4=%d v3=%d v2=%d legacy=%d", v5Queries.Load(), v4Queries.Load(), v3Queries.Load(), v2Queries.Load(), legacyQueries.Load())
 	}
 }
 
@@ -483,7 +573,7 @@ func TestConfirmAgentOpenUsesStatusAfterLostResponse(t *testing.T) {
 	resolver := newTxtResolver(cfg)
 	resolver.timeout = 30 * time.Millisecond
 	defer resolver.close()
-	if err := confirmAgentOpen(cfg, resolver, "0123456789abcdef", "fedcba9876543210", "ok", true); err != nil {
+	if _, err := confirmAgentOpen(cfg, resolver, "0123456789abcdef", "fedcba9876543210", "ok", true); err != nil {
 		t.Fatal(err)
 	}
 	if aopenQueries.Load() == 0 || statusQueries.Load() == 0 {
@@ -493,7 +583,7 @@ func TestConfirmAgentOpenUsesStatusAfterLostResponse(t *testing.T) {
 
 func TestConfirmAgentOpenStateMatrix(t *testing.T) {
 	t.Run("legacy empty lease", func(t *testing.T) {
-		if err := confirmAgentOpen(config{}, &txtResolver{}, "cid", "", "ok", false); err != nil {
+		if _, err := confirmAgentOpen(config{}, &txtResolver{}, "cid", "", "ok", false); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -519,7 +609,7 @@ func TestConfirmAgentOpenStateMatrix(t *testing.T) {
 			resolver := newTxtResolver(cfg)
 			resolver.timeout = 20 * time.Millisecond
 			defer resolver.close()
-			err := confirmAgentOpen(cfg, resolver, "0123456789abcdef", "fedcba9876543210", tc.status, true)
+			_, err := confirmAgentOpen(cfg, resolver, "0123456789abcdef", "fedcba9876543210", tc.status, true)
 			if tc.wantErr == "" && err != nil {
 				t.Fatal(err)
 			}
@@ -548,7 +638,7 @@ func TestConfirmAgentOpenStateMatrix(t *testing.T) {
 		resolver := newTxtResolver(cfg)
 		resolver.timeout = 20 * time.Millisecond
 		defer resolver.close()
-		if err := confirmAgentOpen(cfg, resolver, "0123456789abcdef", "fedcba9876543210", "ok", true); err != nil {
+		if _, err := confirmAgentOpen(cfg, resolver, "0123456789abcdef", "fedcba9876543210", "ok", true); err != nil {
 			t.Fatal(err)
 		}
 		if opens.Load() != 2 {
@@ -573,7 +663,7 @@ func TestConfirmAgentOpenStateMatrix(t *testing.T) {
 		resolver.timeout = 5 * time.Second
 		defer resolver.close()
 		started := time.Now()
-		err := confirmAgentOpenUntil(cfg, resolver, "0123456789abcdef", "fedcba9876543210", "ok", started.Add(100*time.Millisecond))
+		_, err := confirmAgentOpenUntil(cfg, resolver, "0123456789abcdef", "fedcba9876543210", "ok", started.Add(100*time.Millisecond))
 		if err == nil || !strings.Contains(err.Error(), "deadline") {
 			t.Fatalf("deadline error=%v", err)
 		}
@@ -612,6 +702,12 @@ func TestRunAgentWithContextCancelsAndClosesResolverPools(t *testing.T) {
 	ip, port := startProxyTXTStub(t, func(name string) (string, bool) {
 		if strings.Contains(name, ".encoding.test.") {
 			return "base64", true
+		}
+		// A pre-A5 server knows only the v2/v3/v4 markers: every newer
+		// probe (v5 included) is rejected as malformed exactly like the
+		// real handler does.
+		if strings.Contains(name, ".v5.") || strings.Contains(name, ".v4.") || strings.Contains(name, ".v3.") {
+			return "ERR malformed", true
 		}
 		if strings.Contains(name, ".apoll.") {
 			return "EMPTY", true
@@ -774,7 +870,7 @@ func TestEndToEndReverseSOCKS5OverTCP(t *testing.T) {
 		AllowProxy:       true,
 		ProxyMaxConn:     4,
 		ProxyBufBytes:    32 * 1024,
-		Logger:           stdlog.New(io.Discard, "", 0),
+		Logger:           testServerLogger(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1103,7 +1199,7 @@ func startTCPEmbeddedServer(t *testing.T) (dnsIP, dnsPort, socksAddr string, sec
 		AllowProxy:       true,
 		ProxyMaxConn:     8,
 		ProxyBufBytes:    64 * 1024,
-		Logger:           stdlog.New(io.Discard, "", 0),
+		Logger:           testServerLogger(),
 	})
 	if err != nil {
 		t.Fatal(err)

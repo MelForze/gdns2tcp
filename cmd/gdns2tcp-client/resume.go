@@ -33,6 +33,7 @@ type resumeCache struct {
 	spoolPath      string
 	bitmapPath     string
 	bitmap         []byte
+	partial        []uint32 // current-process verified chunks; durable bits stay batch-based
 	meta           resumeMeta
 	dirtyBatches   int
 	lastCheckpoint time.Time
@@ -304,6 +305,7 @@ func (c *resumeCache) open(chunkCount, batchSize int, sourceSHA256 string, encod
 	}
 	c.bitmapFile = bitmapFile
 	c.meta = want
+	c.partial = make([]uint32, batchCount)
 	c.dirtyBatches = 0
 	c.lastCheckpoint = time.Now()
 	_ = os.Chtimes(c.dir, time.Now(), time.Now())

@@ -12,8 +12,8 @@
       * keeping TCP DNS connections alive in a connection pool;
       * requesting several file chunks per DNS query (db batches);
       * using the same 32 workers / 14-chunk download defaults as the Go client;
-      * retrying only the failed/timed-out DNS query without changing
-        transport, batch size, or parallelism;
+      * shrinking UDP wire batches after loss or truncation and growing on success;
+      * repairing failed batches after healthy work, with bounded attempts;
       * showing transfer rate, ETA, and retry count.
 
     The script deliberately parses its own command line so both PowerShell
@@ -41,7 +41,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '2.2.1-go-resolver'
+$ScriptVersion = '2.3.0-adaptive-download'
 
 function Show-Help {
     @"
@@ -72,6 +72,8 @@ Connection and authentication:
   -DnsServer, --dns-server, -ds <s>  DNS server address. Optional.
   -DnsPort, --dns-port, -dp <port>   DNS server port. Default: 53.
   -Tcp, --tcp                         Use DNS over TCP.
+  -UdpOnly, --udp-only                Require UDP; incompatible with -Tcp.
+                                      Uses an active OS DNS server if omitted.
 
 Transfer options:
   -OutFile, --out <path>              Output path for Download.
@@ -80,8 +82,10 @@ Transfer options:
   -Parallelism, --parallelism <n>     Concurrent bulk DNS queries, 1..64. Default: 32.
   -BatchSize, --batch <n>             Download chunks per query, 1..32.
                                       Default: 14 (same as the Go client).
-  -Retries, --retries <n>             Attempts for the SAME failed DNS query, 1..100.
-                                      Default: 10. No transport/batch fallback.
+  -Retries, --retries <n>             Failure budget per logical download batch, 1..100.
+                                      Default: 10; other DNS queries use this as attempts.
+  -NoProgressTimeoutSeconds <n>       Download idle deadline, 1..86400. Default: 60.
+    --no-progress-timeout-seconds <n>  Resets after validated useful bytes arrive.
   -RetryDelayMs, --retry-delay-ms <n> Base retry backoff in milliseconds.
                                       Default: 250; retries wait 250ms, 500ms, ... like Go.
   -LogPath <path>                     Optional log file.
@@ -96,8 +100,10 @@ Performance notes:
     over TCP when the UDP response is truncated (TC=1).
   * With explicit -DnsServer, the script uses the same raw direct DNS path as
     the Go client: UDP unless -Tcp is supplied; no transport fallback chain.
-  * Downloads use 32 workers x 14-chunk batches by default. Failed/timed-out
-    queries retry only their own batch with Go-style 250ms incremental backoff.
+  * BatchSize is the download ceiling. UDP queries shrink after loss or TC=1
+    and cautiously grow after successes. Failed logical batches are repaired
+    after healthy work; completed pieces are retained. NoProgressTimeoutSeconds
+    bounds stalls. -UdpOnly bypasses native Windows UDP-to-TCP fallback.
 
 Examples:
   .\gdns2tcp-client.ps1 -Domain files.example.com -Mode Test
@@ -158,6 +164,8 @@ $cfg = [ordered]@{
     DnsServer             = ''
     DnsPort               = 53
     Tcp                   = $false
+    UdpOnly               = $false
+    NoProgressTimeoutSeconds = 60
     ChunkSize             = 180
     MaxDownloadBytes      = [int64]268435456
     Parallelism           = 32
@@ -256,6 +264,11 @@ try {
             '-tcp'          { $cfg.Tcp = $true; continue }
             '--tcp'         { $cfg.Tcp = $true; continue }
 
+            '-udponly'      { $cfg.UdpOnly = $true; continue }
+            '--udp-only'    { $cfg.UdpOnly = $true; continue }
+            '-noprogresstimeoutseconds' { $raw = Get-OptionValue $name ([ref]$i) $args $hasInlineValue $inlineValue; $cfg.NoProgressTimeoutSeconds = [int](ConvertTo-IntegerOption $name $raw 1 86400); continue }
+            '--no-progress-timeout-seconds' { $raw = Get-OptionValue $name ([ref]$i) $args $hasInlineValue $inlineValue; $cfg.NoProgressTimeoutSeconds = [int](ConvertTo-IntegerOption $name $raw 1 86400); continue }
+
             '-chunksize'    { $raw = Get-OptionValue $name ([ref]$i) $args $hasInlineValue $inlineValue; $cfg.ChunkSize = [int](ConvertTo-IntegerOption $name $raw 32 180); continue }
             '--chunk-size'  { $raw = Get-OptionValue $name ([ref]$i) $args $hasInlineValue $inlineValue; $cfg.ChunkSize = [int](ConvertTo-IntegerOption $name $raw 32 180); continue }
             '-maxdownloadbytes'   { $raw = Get-OptionValue $name ([ref]$i) $args $hasInlineValue $inlineValue; $cfg.MaxDownloadBytes = [int64](ConvertTo-IntegerOption $name $raw 1 2147483647); continue }
@@ -299,6 +312,8 @@ $OutFile = [string]$cfg.OutFile
 $DnsServer = [string]$cfg.DnsServer
 $DnsPort = [int]$cfg.DnsPort
 $Tcp = [bool]$cfg.Tcp
+$UdpOnly = [bool]$cfg.UdpOnly
+$NoProgressTimeoutSeconds = [int]$cfg.NoProgressTimeoutSeconds
 $ChunkSize = [int]$cfg.ChunkSize
 $MaxDownloadBytes = [int64]$cfg.MaxDownloadBytes
 $Parallelism = [int]$cfg.Parallelism
@@ -342,6 +357,7 @@ function Normalize-Domain {
 }
 
 function Assert-Configuration {
+    if ($Tcp -and $UdpOnly) { throw 'Tcp and UdpOnly are mutually exclusive.' }
     if ([string]::IsNullOrWhiteSpace($Domain)) { throw 'Domain is required. Run --help for usage.' }
     if ([string]::IsNullOrWhiteSpace($Mode)) { throw 'Mode is required. Use -Mode or --test/--list/--upload/--download.' }
     if ($Mode -in @('List','Upload','Download') -and [string]::IsNullOrWhiteSpace($Pass)) {
@@ -361,7 +377,7 @@ function Import-GdnsNative {
     # cannot be redefined. Reuse this exact native helper when the script is
     # executed more than once in the same PowerShell session. The versioned
     # type name also avoids collisions with older revisions of this script.
-    $existingNativeType = ('Gdns2TcpNativeV20260915R3' -as [type])
+    $existingNativeType = ('Gdns2TcpNativeV20261025R1' -as [type])
     if ($null -ne $existingNativeType) {
         $script:NativeLoaded = $true
         return
@@ -374,6 +390,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.NetworkInformation;
 using System.Security.Cryptography;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -381,7 +398,7 @@ using System.ComponentModel;
 using System.Threading;
 using System.Threading.Tasks;
 
-public static class Gdns2TcpNativeV20260915R3
+public static class Gdns2TcpNativeV20261025R1
 {
     private static readonly char[] B32 = "abcdefghijklmnopqrstuvwxyz234567".ToCharArray();
     private const int PoolSize = 64;
@@ -443,6 +460,19 @@ public static class Gdns2TcpNativeV20260915R3
 
     [DllImport("dnsapi.dll", EntryPoint = "DnsRecordListFree")]
     private static extern void DnsRecordListFreeNative(IntPtr pRecordList, int freeType);
+
+    public static string GetSystemDnsServer()
+    {
+        foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (adapter.OperationalStatus != OperationalStatus.Up ||
+                adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+            foreach (IPAddress address in adapter.GetIPProperties().DnsAddresses)
+                if (!address.Equals(IPAddress.Any) && !address.Equals(IPAddress.IPv6Any))
+                    return address.ToString();
+        }
+        throw new Exception("No active system DNS server found; specify -DnsServer with -UdpOnly");
+    }
 
     private static string QueryWindowsResolverOnce(string name, bool tcpOnly)
     {
@@ -549,11 +579,24 @@ public static class Gdns2TcpNativeV20260915R3
         return UdpPool[n % UdpPool.Length];
     }
 
-    private static IPEndPoint ResolveEndpoint(string server, int port)
+    private static IPEndPoint ResolveEndpoint(string server, int port, DownloadControl control = null)
     {
         IPAddress ip;
         if (IPAddress.TryParse(server, out ip)) return new IPEndPoint(ip, port);
-        IPAddress[] addresses = Dns.GetHostAddresses(server);
+        IPAddress[] addresses;
+        if (control == null) addresses = Dns.GetHostAddresses(server);
+        else
+        {
+            Task<IPAddress[]> lookup = Task.Factory.StartNew(() => Dns.GetHostAddresses(server),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            lookup.ContinueWith(t => { var observed = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+            if (!lookup.Wait(control.RemainingMs()))
+            {
+                control.RemainingMs();
+                throw new TimeoutException("DNS server address lookup exceeded download budget");
+            }
+            addresses = lookup.GetAwaiter().GetResult();
+        }
         if (addresses == null || addresses.Length == 0) throw new Exception("Unable to resolve DNS server " + server);
         for (int i = 0; i < addresses.Length; i++)
             if (addresses[i].AddressFamily == AddressFamily.InterNetwork)
@@ -579,14 +622,15 @@ public static class Gdns2TcpNativeV20260915R3
         slot.Port = 0;
     }
 
-    private static void EnsureTcp(TcpSlot slot, string server, int port, int timeoutMs)
+    private static void EnsureTcp(TcpSlot slot, string server, int port, int timeoutMs, DownloadControl control = null)
     {
         if (slot.Client != null && slot.Stream != null &&
             string.Equals(slot.Server, server, StringComparison.OrdinalIgnoreCase) && slot.Port == port)
             return;
 
         CloseTcp(slot);
-        IPEndPoint ep = ResolveEndpoint(server, port);
+        IPEndPoint ep = ResolveEndpoint(server, port, control);
+        if (control != null) timeoutMs = Math.Max(1, Math.Min(timeoutMs, control.RemainingMs()));
         var client = new TcpClient(ep.AddressFamily);
         IAsyncResult ar = client.BeginConnect(ep.Address, ep.Port, null, null);
         try
@@ -611,14 +655,15 @@ public static class Gdns2TcpNativeV20260915R3
         slot.Port = port;
     }
 
-    private static void EnsureUdp(UdpSlot slot, string server, int port, int timeoutMs)
+    private static void EnsureUdp(UdpSlot slot, string server, int port, int timeoutMs, DownloadControl control = null)
     {
         if (slot.Client != null &&
             string.Equals(slot.Server, server, StringComparison.OrdinalIgnoreCase) && slot.Port == port)
             return;
 
         CloseUdp(slot);
-        IPEndPoint ep = ResolveEndpoint(server, port);
+        IPEndPoint ep = ResolveEndpoint(server, port, control);
+        if (control != null) timeoutMs = Math.Max(1, Math.Min(timeoutMs, control.RemainingMs()));
         var client = new UdpClient(ep.AddressFamily);
         client.Connect(ep);
         client.Client.ReceiveTimeout = timeoutMs;
@@ -696,7 +741,7 @@ public static class Gdns2TcpNativeV20260915R3
         if (id != expectedId) throw new Exception("DNS transaction ID mismatch");
         int rcode = response[3] & 0x0F;
         if (rcode != 0) throw new Exception("DNS RCODE " + rcode);
-        if ((response[2] & 0x02) != 0) throw new Exception("DNS response truncated (TC=1); use TCP or reduce BatchSize");
+        if ((response[2] & 0x02) != 0) throw new Exception("DNS response truncated (TC=1)");
 
         int qd = (response[4] << 8) | response[5];
         int an = (response[6] << 8) | response[7];
@@ -742,19 +787,31 @@ public static class Gdns2TcpNativeV20260915R3
         throw new Exception("DNS response contains no TXT answer");
     }
 
-    private static string QueryUdpOnce(string name, string server, int port, int timeoutMs, ushort id)
+    private static void EnterQuerySlot(object gate, DownloadControl control)
+    {
+        if (control == null) { Monitor.Enter(gate); return; }
+        while (!Monitor.TryEnter(gate, Math.Min(50, control.RemainingMs()))) { }
+    }
+
+    private static string QueryUdpOnce(string name, string server, int port, int timeoutMs, ushort id, DownloadControl control = null)
     {
         byte[] query = BuildQuery(name, id);
         UdpSlot slot = NextUdpSlot();
-        lock (slot.Gate)
+        EnterQuerySlot(slot.Gate, control);
+        try
         {
             try
             {
-                EnsureUdp(slot, server, port, timeoutMs);
+                if (control != null) timeoutMs = Math.Max(1, Math.Min(timeoutMs, control.RemainingMs()));
+                EnsureUdp(slot, server, port, timeoutMs, control);
+                if (control != null) timeoutMs = Math.Max(1, Math.Min(timeoutMs, control.RemainingMs()));
+                slot.Client.Client.ReceiveTimeout = timeoutMs;
+                slot.Client.Client.SendTimeout = timeoutMs;
                 slot.Client.Send(query, query.Length);
                 IPEndPoint remote = slot.Client.Client.AddressFamily == AddressFamily.InterNetworkV6
                     ? new IPEndPoint(IPAddress.IPv6Any, 0)
                     : new IPEndPoint(IPAddress.Any, 0);
+                if (control != null) slot.Client.Client.ReceiveTimeout = Math.Max(1, Math.Min(timeoutMs, control.RemainingMs()));
                 byte[] response = slot.Client.Receive(ref remote);
                 return ParseTxt(response, id);
             }
@@ -764,12 +821,15 @@ public static class Gdns2TcpNativeV20260915R3
                 throw;
             }
         }
+        finally { Monitor.Exit(slot.Gate); }
     }
 
-    private static void ReadExactly(Stream stream, byte[] buffer, int offset, int count)
+    private static void ReadExactly(Stream stream, byte[] buffer, int offset, int count, DownloadControl control = null)
     {
         while (count > 0)
         {
+            if (control != null && stream.CanTimeout)
+                stream.ReadTimeout = Math.Max(1, Math.Min(stream.ReadTimeout, control.RemainingMs()));
             int n = stream.Read(buffer, offset, count);
             if (n <= 0) throw new EndOfStreamException();
             offset += n;
@@ -777,27 +837,35 @@ public static class Gdns2TcpNativeV20260915R3
         }
     }
 
-    private static string QueryTcpOnce(string name, string server, int port, int timeoutMs, ushort id)
+    private static string QueryTcpOnce(string name, string server, int port, int timeoutMs, ushort id, DownloadControl control = null)
     {
         byte[] query = BuildQuery(name, id);
         TcpSlot slot = NextTcpSlot();
-        lock (slot.Gate)
+        EnterQuerySlot(slot.Gate, control);
+        try
         {
             try
             {
-                EnsureTcp(slot, server, port, timeoutMs);
+                if (control != null) timeoutMs = Math.Max(1, Math.Min(timeoutMs, control.RemainingMs()));
+                EnsureTcp(slot, server, port, timeoutMs, control);
+                if (control != null) timeoutMs = Math.Max(1, Math.Min(timeoutMs, control.RemainingMs()));
+                slot.Client.ReceiveTimeout = timeoutMs;
+                slot.Client.SendTimeout = timeoutMs;
                 NetworkStream stream = slot.Stream;
-                stream.WriteByte((byte)(query.Length >> 8));
-                stream.WriteByte((byte)(query.Length & 0xFF));
-                stream.Write(query, 0, query.Length);
+                byte[] frame = new byte[query.Length + 2];
+                frame[0] = (byte)(query.Length >> 8);
+                frame[1] = (byte)query.Length;
+                Array.Copy(query, 0, frame, 2, query.Length);
+                if (control != null) stream.WriteTimeout = Math.Max(1, Math.Min(timeoutMs, control.RemainingMs()));
+                stream.Write(frame, 0, frame.Length);
                 stream.Flush();
 
                 byte[] len = new byte[2];
-                ReadExactly(stream, len, 0, 2);
+                ReadExactly(stream, len, 0, 2, control);
                 int responseLength = (len[0] << 8) | len[1];
                 if (responseLength < 12) throw new Exception("Invalid TCP DNS response length");
                 byte[] response = new byte[responseLength];
-                ReadExactly(stream, response, 0, response.Length);
+                ReadExactly(stream, response, 0, response.Length, control);
                 return ParseTxt(response, id);
             }
             catch
@@ -807,6 +875,7 @@ public static class Gdns2TcpNativeV20260915R3
                 throw;
             }
         }
+        finally { Monitor.Exit(slot.Gate); }
     }
 
     private static string QueryWithRetries(string name, string server, int port, int timeoutMs,
@@ -919,223 +988,237 @@ public static class Gdns2TcpNativeV20260915R3
         return true;
     }
 
-    private static string QueryDownloadWithRetries(string secret, string domain, string sid,
-                                                   int from, int count, string server, int port,
-                                                   int timeoutMs, int retries, int retryDelayMs, bool tcp)
+    // Keep the caller's logical batches stable. Wire ranges may shrink, but a
+    // logical batch completes once, only after all of its pieces validate.
+    private sealed class DownloadBatch
     {
-        if (retries < 1) retries = 1;
-        // Match the Go client: authenticatedNames is built once for the batch,
-        // then resolver.queryNames retries that same logical DNS name.
-        string qname = count == 1
-            ? BuildDownloadName(secret, domain, sid, from)
-            : BuildBatchName(secret, domain, sid, from, count);
-        Exception last = null;
-        for (int attempt = 0; attempt < retries; attempt++)
+        public int From, Count, Done, Failures, Attempts, WireLimit;
+        public string LastError;
+    }
+
+    private sealed class DownloadControl
+    {
+        public readonly object Gate = new object();
+        public readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
+        public long LastProgress;
+        public int WireSize, Ceiling, Successes, NoProgressMs;
+        public int RemainingMs()
         {
-            try
+            lock (Gate)
             {
-                ushort id = NextId();
-                return tcp
-                    ? QueryTcpOnce(qname, server, port, timeoutMs, id)
-                    : QueryUdpOnce(qname, server, port, timeoutMs, id);
+                long remaining = NoProgressMs - (Clock.ElapsedMilliseconds - LastProgress);
+                if (remaining <= 0) throw new TimeoutException("Download no-progress timeout");
+                return (int)Math.Min(int.MaxValue, remaining);
             }
-            catch (Exception ex)
+        }
+        public void Progress()
+        {
+            lock (Gate)
             {
-                last = ex;
-                if (attempt + 1 < retries)
+                LastProgress = Clock.ElapsedMilliseconds;
+                if (++Successes >= 8)
                 {
-                    Interlocked.Increment(ref RetriedDownloadQueries);
-                    Thread.Sleep(retryDelayMs * (attempt + 1));
+                    WireSize = Math.Min(Ceiling, WireSize + 1);
+                    Successes = 0;
                 }
             }
         }
-        throw new Exception("DNS download query failed after " + retries +
-            " attempt(s) for chunks " + from + ".." + (from + count - 1) +
-            ": " + (last == null ? "unknown error" : last.Message), last);
-    }
-
-    public static void DownloadChunksToSpool(string secret, string domain, string sid, int chunkCount,
-                                             long encodedSize, string spoolPath, string server, int port,
-                                             int timeoutMs, int retries, int retryDelayMs,
-                                             int concurrency, bool tcp, int batchSize)
-    {
-        if (chunkCount <= 0) throw new ArgumentException("chunkCount");
-        if (encodedSize <= 0) throw new ArgumentException("encodedSize");
-        if (batchSize < 1) batchSize = 1;
-        if (batchSize > 32) batchSize = 32;
-        int batchCountTotal = (chunkCount + batchSize - 1) / batchSize;
-        int workerCount = Math.Min(Math.Max(1, concurrency), batchCountTotal);
-        var tasks = new Task[workerCount];
-        var writeGate = new object();
-        var errorGate = new object();
-        int nextBatch = -1;
-        Exception failure = null;
-
-        using (var spool = new FileStream(spoolPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        public void Shrink(int failedCount)
         {
-            spool.SetLength(encodedSize);
-            for (int worker = 0; worker < workerCount; worker++)
+            lock (Gate)
             {
-                tasks[worker] = Task.Run(() =>
-                {
-                    while (true)
-                    {
-                        lock (errorGate) { if (failure != null) return; }
-                        int batchIndex = Interlocked.Increment(ref nextBatch);
-                        if (batchIndex >= batchCountTotal) return;
-                        int from = batchIndex * batchSize;
-                        int count = Math.Min(batchSize, chunkCount - from);
-                        try
-                        {
-                            string data = QueryDownloadWithRetries(secret, domain, sid, from, count,
-                                server, port, timeoutMs, retries, retryDelayMs, tcp);
-                            long offset = (long)from * 254L;
-                            int expected = (int)Math.Min((long)count * 254L, encodedSize - offset);
-                            if (data.Length != expected)
-                                throw new Exception("DNS batch length mismatch at chunk " + from + ": got " + data.Length + ", expected " + expected);
-                            if (!IsBase64Text(data)) throw new Exception("DNS batch contains invalid base64 characters at chunk " + from);
-                            byte[] bytes = Encoding.ASCII.GetBytes(data);
-                            lock (writeGate)
-                            {
-                                spool.Position = offset;
-                                spool.Write(bytes, 0, bytes.Length);
-                            }
-                            Interlocked.Add(ref CompletedChunks, count);
-                        }
-                        catch (Exception ex)
-                        {
-                            lock (errorGate) { if (failure == null) failure = ex; }
-                            return;
-                        }
-                    }
-                });
+                WireSize = Math.Max(1, Math.Min(WireSize, failedCount / 2));
+                Successes = 0;
             }
-            Task.WaitAll(tasks);
-            if (failure != null) throw new Exception("parallel chunk download: " + failure.Message, failure);
+        }
+        public void Delay(int milliseconds)
+        {
+            while (milliseconds > 0)
+            {
+                int step = Math.Min(50, Math.Min(milliseconds, RemainingMs()));
+                Thread.Sleep(step);
+                milliseconds -= step;
+            }
+            RemainingMs();
         }
     }
 
+    private static string QueryDownloadOnce(string secret, string domain, string sid, int from,
+        int count, string server, int port, int timeoutMs, bool tcp, bool system, DownloadControl control)
+    {
+        string name = count == 1 ? BuildDownloadName(secret, domain, sid, from)
+            : BuildBatchName(secret, domain, sid, from, count);
+        int remaining = control.RemainingMs();
+        if (system)
+        {
+            // DnsQuery_W is synchronous and cannot be cancelled. A timed-out
+            // native lookup owns no spool data; it frees its records on return.
+            // Dedicated threads avoid nested thread-pool starvation at 64 workers.
+            Task<string> lookup = Task.Factory.StartNew(() => QueryWindowsResolverOnce(name, tcp),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            lookup.ContinueWith(t => { var observed = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+            if (!lookup.Wait(remaining))
+            {
+                control.RemainingMs();
+                throw new TimeoutException("Windows DNS lookup exceeded no-progress budget");
+            }
+            return lookup.GetAwaiter().GetResult();
+        }
+        int budget = Math.Max(1, Math.Min(timeoutMs, remaining));
+        ushort id = NextId();
+        return tcp ? QueryTcpOnce(name, server, port, budget, id, control)
+            : QueryUdpOnce(name, server, port, budget, id, control);
+    }
+
+    private static void DownloadChunksToSpoolCore(string secret, string domain, string sid,
+        int chunkCount, long encodedSize, string spoolPath, string server, int port, int timeoutMs,
+        int retries, int retryDelayMs, int concurrency, bool tcp, int batchSize, bool system,
+        int noProgressTimeoutSeconds)
+    {
+        if (chunkCount <= 0) throw new ArgumentException("chunkCount");
+        if (encodedSize <= 0 || (encodedSize + 253L) / 254L != chunkCount)
+            throw new ArgumentException("encodedSize does not match chunkCount");
+        if (noProgressTimeoutSeconds < 1 || noProgressTimeoutSeconds > 86400)
+            throw new ArgumentException("noProgressTimeoutSeconds must be between 1 and 86400");
+        batchSize = Math.Max(1, Math.Min(32, batchSize));
+        retries = Math.Max(1, Math.Min(100, retries));
+        CompletedChunks = 0;
+        RetriedDownloadQueries = 0;
+        var control = new DownloadControl { WireSize = batchSize, Ceiling = batchSize,
+            NoProgressMs = noProgressTimeoutSeconds * 1000 };
+        var pending = new List<DownloadBatch>();
+        for (int from = 0; from < chunkCount; from += batchSize)
+        {
+            int count = Math.Min(batchSize, chunkCount - from);
+            pending.Add(new DownloadBatch { From = from, Count = count, WireLimit = batchSize });
+        }
+        var writeGate = new object();
+        using (var spool = new FileStream(spoolPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            spool.SetLength(encodedSize);
+            while (pending.Count > 0)
+            {
+                // Finish the healthy first pass before any failed logical batch
+                // is revisited. Each following pass repairs only incomplete work.
+                List<DownloadBatch> phase = pending;
+                var deferred = new List<DownloadBatch>();
+                int cursor = -1;
+                var tasks = new Task[Math.Min(Math.Max(1, concurrency), phase.Count)];
+                for (int worker = 0; worker < tasks.Length; worker++)
+                {
+                    tasks[worker] = Task.Run(() =>
+                    {
+                        while (true)
+                        {
+                            control.RemainingMs();
+                            int index = Interlocked.Increment(ref cursor);
+                            if (index >= phase.Count) return;
+                            DownloadBatch batch = phase[index];
+                            if (batch.Failures > 0)
+                                control.Delay(Math.Min(60000, retryDelayMs * batch.Failures));
+                            while (batch.Done < batch.Count)
+                            {
+                                int count;
+                                lock (control.Gate) count = Math.Min(batch.Count - batch.Done,
+                                    Math.Min(batch.WireLimit, control.WireSize));
+                                try
+                                {
+                                    batch.Attempts++;
+                                    string data = QueryDownloadOnce(secret, domain, sid, batch.From + batch.Done,
+                                        count, server, port, timeoutMs, tcp, system, control);
+                                    int expected = (int)Math.Min(count * 254L,
+                                        encodedSize - (batch.From + batch.Done) * 254L);
+                                    if (data.Length != expected)
+                                        throw new Exception("DNS batch length mismatch at chunk " + (batch.From + batch.Done));
+                                    if (!IsBase64Text(data))
+                                        throw new Exception("DNS batch contains invalid base64 characters at chunk " + (batch.From + batch.Done));
+                                    byte[] bytes = Encoding.ASCII.GetBytes(data);
+                                    // Verified pieces are retained in the encoded spool.
+                                    // Done is the only retained per-batch partial state;
+                                    // no file-sized set of failed-batch buffers is kept.
+                                    lock (writeGate)
+                                    {
+                                        spool.Position = (batch.From + batch.Done) * 254L;
+                                        spool.Write(bytes, 0, bytes.Length);
+                                    }
+                                    batch.Done += count;
+                                    control.Progress();
+                                }
+                                catch (Exception ex)
+                                {
+                                    // Successful pieces stay in the spool. Failed queries get
+                                    // one attempt per pass and at most retries total failures.
+                                    control.RemainingMs();
+                                    batch.LastError = ex.Message;
+                                    batch.Failures++;
+                                    if (!tcp)
+                                    {
+                                        batch.WireLimit = Math.Max(1, Math.Min(batch.WireLimit, count / 2));
+                                        control.Shrink(count);
+                                    }
+                                    if (batch.Failures < retries)
+                                        Interlocked.Increment(ref RetriedDownloadQueries);
+                                    lock (deferred) deferred.Add(batch);
+                                    break;
+                                }
+                            }
+                            if (batch.Done == batch.Count)
+                            {
+                                Interlocked.Add(ref CompletedChunks, batch.Count);
+                            }
+                        }
+                    });
+                }
+                Task.WaitAll(tasks);
+                foreach (DownloadBatch batch in deferred)
+                {
+                    // At least one chunk advances on every successful query,
+                    // so count + retries - 1 bounds all wire attempts per batch.
+                    if (batch.Failures >= retries || batch.Attempts >= batch.Count + retries - 1)
+                        throw new Exception("DNS download exhausted logical batch attempt budget for chunks " +
+                            batch.From + ".." + (batch.From + batch.Count - 1) + ": " + batch.LastError);
+                }
+                pending = deferred;
+            }
+        }
+    }
+
+    public static void DownloadChunksToSpool(string secret, string domain, string sid, int chunkCount,
+        long encodedSize, string spoolPath, string server, int port, int timeoutMs, int retries,
+        int retryDelayMs, int concurrency, bool tcp, int batchSize)
+    {
+        DownloadChunksToSpool(secret, domain, sid, chunkCount, encodedSize, spoolPath, server, port,
+            timeoutMs, retries, retryDelayMs, concurrency, tcp, batchSize, 60);
+    }
+
+    public static void DownloadChunksToSpool(string secret, string domain, string sid, int chunkCount,
+        long encodedSize, string spoolPath, string server, int port, int timeoutMs, int retries,
+        int retryDelayMs, int concurrency, bool tcp, int batchSize, int noProgressTimeoutSeconds)
+    {
+        DownloadChunksToSpoolCore(secret, domain, sid, chunkCount, encodedSize, spoolPath, server, port,
+            timeoutMs, retries, retryDelayMs, concurrency, tcp, batchSize, false, noProgressTimeoutSeconds);
+    }
+
     public static Task BeginDownloadChunksToSpool(string secret, string domain, string sid, int chunkCount,
-                                                  long encodedSize, string spoolPath, string server, int port,
-                                                  int timeoutMs, int retries, int retryDelayMs,
-                                                  int concurrency, bool tcp, int batchSize)
+        long encodedSize, string spoolPath, string server, int port, int timeoutMs, int retries,
+        int retryDelayMs, int concurrency, bool tcp, int batchSize, int noProgressTimeoutSeconds)
     {
         CompletedChunks = 0;
         RetriedDownloadQueries = 0;
         return Task.Run(() => DownloadChunksToSpool(secret, domain, sid, chunkCount, encodedSize,
-            spoolPath, server, port, timeoutMs, retries, retryDelayMs, concurrency, tcp, batchSize));
-    }
-
-
-    private static string QueryWindowsDownloadWithRetries(string secret, string domain, string sid,
-                                                          int from, int count, int retries,
-                                                          int retryBackoffMs, bool tcpOnly)
-    {
-        if (retries < 1) retries = 1;
-        string qname = count == 1
-            ? BuildDownloadName(secret, domain, sid, from)
-            : BuildBatchName(secret, domain, sid, from, count);
-        Exception last = null;
-        for (int attempt = 0; attempt < retries; attempt++)
-        {
-            try
-            {
-                return QueryWindowsResolverOnce(qname, tcpOnly);
-            }
-            catch (Exception ex)
-            {
-                last = ex;
-                if (attempt + 1 < retries)
-                {
-                    Interlocked.Increment(ref RetriedDownloadQueries);
-                    Thread.Sleep(retryBackoffMs * (attempt + 1));
-                }
-            }
-        }
-        throw new Exception("Windows DNS download query failed after " + retries +
-            " attempt(s) for chunks " + from + ".." + (from + count - 1) +
-            ": " + (last == null ? "unknown error" : last.Message), last);
-    }
-
-    public static void DownloadChunksToSpoolSystem(string secret, string domain, string sid,
-                                                   int chunkCount, long encodedSize, string spoolPath,
-                                                   int retries, int retryBackoffMs, int concurrency,
-                                                   bool tcpOnly, int batchSize)
-    {
-        if (chunkCount <= 0) throw new ArgumentException("chunkCount");
-        if (encodedSize <= 0) throw new ArgumentException("encodedSize");
-        if (batchSize < 1) batchSize = 1;
-        if (batchSize > 32) batchSize = 32;
-
-        int batchCountTotal = (chunkCount + batchSize - 1) / batchSize;
-        int workerCount = Math.Min(Math.Max(1, concurrency), batchCountTotal);
-        var tasks = new Task[workerCount];
-        var writeGate = new object();
-        var errorGate = new object();
-        int nextBatch = -1;
-        Exception failure = null;
-
-        using (var spool = new FileStream(spoolPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            spool.SetLength(encodedSize);
-            for (int worker = 0; worker < workerCount; worker++)
-            {
-                tasks[worker] = Task.Run(() =>
-                {
-                    while (true)
-                    {
-                        lock (errorGate) { if (failure != null) return; }
-                        int batchIndex = Interlocked.Increment(ref nextBatch);
-                        if (batchIndex >= batchCountTotal) return;
-
-                        int from = batchIndex * batchSize;
-                        int count = Math.Min(batchSize, chunkCount - from);
-                        try
-                        {
-                            string data = QueryWindowsDownloadWithRetries(
-                                secret, domain, sid, from, count, retries, retryBackoffMs, tcpOnly);
-
-                            long offset = (long)from * 254L;
-                            int expected = (int)Math.Min((long)count * 254L, encodedSize - offset);
-                            if (data.Length != expected)
-                                throw new Exception("DNS batch length mismatch at chunk " + from +
-                                    ": got " + data.Length + ", expected " + expected);
-                            if (!IsBase64Text(data))
-                                throw new Exception("DNS batch contains invalid base64 characters at chunk " + from);
-
-                            byte[] bytes = Encoding.ASCII.GetBytes(data);
-                            lock (writeGate)
-                            {
-                                spool.Position = offset;
-                                spool.Write(bytes, 0, bytes.Length);
-                            }
-                            Interlocked.Add(ref CompletedChunks, count);
-                        }
-                        catch (Exception ex)
-                        {
-                            lock (errorGate) { if (failure == null) failure = ex; }
-                            return;
-                        }
-                    }
-                });
-            }
-
-            Task.WaitAll(tasks);
-            if (failure != null)
-                throw new Exception("parallel Windows-resolver download: " + failure.Message, failure);
-        }
+            spoolPath, server, port, timeoutMs, retries, retryDelayMs, concurrency, tcp, batchSize,
+            noProgressTimeoutSeconds));
     }
 
     public static Task BeginDownloadChunksToSpoolSystem(string secret, string domain, string sid,
-                                                        int chunkCount, long encodedSize, string spoolPath,
-                                                        int retries, int retryBackoffMs, int concurrency,
-                                                        bool tcpOnly, int batchSize)
+        int chunkCount, long encodedSize, string spoolPath, int retries, int retryBackoffMs,
+        int concurrency, bool tcpOnly, int batchSize, int noProgressTimeoutSeconds)
     {
         CompletedChunks = 0;
         RetriedDownloadQueries = 0;
-        return Task.Run(() => DownloadChunksToSpoolSystem(
-            secret, domain, sid, chunkCount, encodedSize, spoolPath,
-            retries, retryBackoffMs, concurrency, tcpOnly, batchSize));
+        return Task.Run(() => DownloadChunksToSpoolCore(secret, domain, sid, chunkCount, encodedSize,
+            spoolPath, null, 53, 5000, retries, retryBackoffMs, concurrency, tcpOnly, batchSize, true,
+            noProgressTimeoutSeconds));
     }
 
     private static string BuildUploadName(string secret, string domain, string sid, int index,
@@ -1542,7 +1625,7 @@ function Invoke-TxtQueryOne {
 
     if (-not [string]::IsNullOrWhiteSpace($script:EffectiveDnsServer)) {
         Import-GdnsNative
-        return [string][Gdns2TcpNativeV20260915R3]::QueryTxt(
+        return [string][Gdns2TcpNativeV20261025R1]::QueryTxt(
             $queryName,
             $script:EffectiveDnsServer,
             $DnsPort,
@@ -1559,7 +1642,7 @@ function Invoke-TxtQueryOne {
     # call dnsapi!DnsQuery directly. With standard options Windows starts with
     # UDP and retries the SAME DNS query over TCP when the reply has TC=1.
     Import-GdnsNative
-    return [string][Gdns2TcpNativeV20260915R3]::QuerySystemTxt(
+    return [string][Gdns2TcpNativeV20261025R1]::QuerySystemTxt(
         $queryName,
         $Retries,
         $RetryDelayMs,
@@ -1773,10 +1856,10 @@ function Invoke-NativeDownloadAttempt {
     $proto = if ($UseTcp) { 'TCP' } else { 'UDP' }
     Write-Log -Level 'INFO' -Message "Fast download: $proto, $Workers workers, batch $Batch, resolver $script:EffectiveDnsServer`:$DnsPort."
     $started = Get-Date
-    $task = [Gdns2TcpNativeV20260915R3]::BeginDownloadChunksToSpool(
+    $task = [Gdns2TcpNativeV20261025R1]::BeginDownloadChunksToSpool(
         $Pass, $script:DomainName, $Sid, $ChunkCount, $EncodedSize, $SpoolPath,
         $script:EffectiveDnsServer, $DnsPort, 5000, $Retries, $RetryDelayMs,
-        $Workers, $UseTcp, $Batch
+        $Workers, $UseTcp, $Batch, $NoProgressTimeoutSeconds
     )
 
     try {
@@ -1785,11 +1868,11 @@ function Invoke-NativeDownloadAttempt {
             # If UI formatting fails, keep waiting for the task so its FileStream
             # is closed before another retry is allowed to reuse the spool path.
             try {
-                [int]$done = [Gdns2TcpNativeV20260915R3]::CompletedChunks
+                [int]$done = [Gdns2TcpNativeV20261025R1]::CompletedChunks
                 [double]$elapsed = ((Get-Date) - $started).TotalSeconds
                 [int64]$bytesDone = [Math]::Min(([int64]$done * 254), $EncodedSize)
                 [double]$rate = if ($elapsed -gt 0) { $bytesDone / $elapsed } else { 0 }
-                [int]$retryCount = [Gdns2TcpNativeV20260915R3]::RetriedDownloadQueries
+                [int]$retryCount = [Gdns2TcpNativeV20261025R1]::RetriedDownloadQueries
                 $status = "$done of $ChunkCount chunks"
                 if ($retryCount -gt 0) { $status += "  retries $retryCount" }
                 if ($rate -gt 0) {
@@ -1812,9 +1895,9 @@ function Invoke-NativeDownloadAttempt {
         # Always observe the task result. Once this returns/throws, the native
         # downloader has left its using(FileStream) block and released the file.
         $task.GetAwaiter().GetResult()
-        [int]$retryCount = [Gdns2TcpNativeV20260915R3]::RetriedDownloadQueries
+        [int]$retryCount = [Gdns2TcpNativeV20261025R1]::RetriedDownloadQueries
         if ($retryCount -gt 0) {
-            Write-Log -Level 'INFO' -Message "Recovered $retryCount transient DNS failure(s) by re-requesting only the same failed query; transport/batch/workers were unchanged."
+            Write-Log -Level 'INFO' -Message "Scheduled $retryCount failed DNS query repair(s); completed pieces were retained and UDP wire batches adapted within the configured ceiling."
         }
     }
     finally {
@@ -1836,19 +1919,19 @@ function Invoke-SystemDownloadAttempt {
     $resolverMode = if ($UseTcp) { 'Windows system resolver (TCP-only)' } else { 'Windows system resolver (standard)' }
     Write-Log -Level 'INFO' -Message "Fast download: $resolverMode, $Workers workers, batch $Batch."
     $started = Get-Date
-    $task = [Gdns2TcpNativeV20260915R3]::BeginDownloadChunksToSpoolSystem(
+    $task = [Gdns2TcpNativeV20261025R1]::BeginDownloadChunksToSpoolSystem(
         $Pass, $script:DomainName, $Sid, $ChunkCount, $EncodedSize, $SpoolPath,
-        $Retries, $RetryDelayMs, $Workers, $UseTcp, $Batch
+        $Retries, $RetryDelayMs, $Workers, $UseTcp, $Batch, $NoProgressTimeoutSeconds
     )
 
     try {
         while (-not $task.IsCompleted) {
             try {
-                [int]$done = [Gdns2TcpNativeV20260915R3]::CompletedChunks
+                [int]$done = [Gdns2TcpNativeV20261025R1]::CompletedChunks
                 [double]$elapsed = ((Get-Date) - $started).TotalSeconds
                 [int64]$bytesDone = [Math]::Min(([int64]$done * 254), $EncodedSize)
                 [double]$rate = if ($elapsed -gt 0) { $bytesDone / $elapsed } else { 0 }
-                [int]$retryCount = [Gdns2TcpNativeV20260915R3]::RetriedDownloadQueries
+                [int]$retryCount = [Gdns2TcpNativeV20261025R1]::RetriedDownloadQueries
                 $status = "$done of $ChunkCount chunks"
                 if ($retryCount -gt 0) { $status += "  retries $retryCount" }
                 if ($rate -gt 0) {
@@ -1867,9 +1950,9 @@ function Invoke-SystemDownloadAttempt {
         }
 
         $task.GetAwaiter().GetResult()
-        [int]$retryCount = [Gdns2TcpNativeV20260915R3]::RetriedDownloadQueries
+        [int]$retryCount = [Gdns2TcpNativeV20261025R1]::RetriedDownloadQueries
         if ($retryCount -gt 0) {
-            Write-Log -Level 'INFO' -Message "Recovered $retryCount transient DNS failure(s) by retrying only the affected batch."
+            Write-Log -Level 'INFO' -Message "Scheduled $retryCount failed DNS query repair(s); completed pieces were retained."
         }
     }
     finally {
@@ -1926,7 +2009,7 @@ function Invoke-Download {
         }
 
         Import-GdnsNative
-        [Gdns2TcpNativeV20260915R3]::DecodeSpoolToOutput($spoolPath, $Pass, $tempOutput, $MaxDownloadBytes)
+        [Gdns2TcpNativeV20261025R1]::DecodeSpoolToOutput($spoolPath, $Pass, $tempOutput, $MaxDownloadBytes)
         $actualHash = (Get-FileHash -LiteralPath $tempOutput -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actualHash -ne $meta[1].ToLowerInvariant()) { throw 'Download source digest mismatch.' }
         [IO.File]::Move($tempOutput, $outputPath)
@@ -1948,7 +2031,7 @@ function Invoke-Upload {
     try {
         Import-GdnsNative
         Write-Log -Level 'INFO' -Message "Compressing and encrypting $inputPath to a disk spool."
-        [int64]$encodedSize = [Gdns2TcpNativeV20260915R3]::PrepareUploadToSpool($inputPath, $Pass, $encoding, $spoolPath)
+        [int64]$encodedSize = [Gdns2TcpNativeV20261025R1]::PrepareUploadToSpool($inputPath, $Pass, $encoding, $spoolPath)
         $effectiveChunkSize = Get-UploadChunkSize -Sid $sid -Requested $ChunkSize
         [int]$chunkCount = [Math]::Ceiling($encodedSize / [double]$effectiveChunkSize)
         if ($chunkCount -le 0) { throw 'Upload has no encoded chunks.' }
@@ -1965,7 +2048,7 @@ function Invoke-Upload {
         if (-not [string]::IsNullOrWhiteSpace($script:EffectiveDnsServer)) {
             $proto = if ($uploadTcp) { 'TCP' } else { 'UDP' }
             Write-Log -Level 'INFO' -Message "Fast upload: $proto, up to $Parallelism workers, resolver $script:EffectiveDnsServer`:$DnsPort."
-            $task = [Gdns2TcpNativeV20260915R3]::BeginUploadChunksFromSpool(
+            $task = [Gdns2TcpNativeV20261025R1]::BeginUploadChunksFromSpool(
                 $Pass, $script:DomainName, $sid, $chunkCount, $effectiveChunkSize, $encodedSize,
                 $encoding, $spoolPath, $script:EffectiveDnsServer, $DnsPort, 5000,
                 $Retries, $RetryDelayMs, $Parallelism, $uploadTcp
@@ -1974,7 +2057,7 @@ function Invoke-Upload {
         else {
             $resolverMode = if ($uploadTcp) { 'Windows DNS / TCP-only' } else { 'Windows DNS / standard UDP->TCP-on-TC' }
             Write-Log -Level 'INFO' -Message "Fast upload: $resolverMode, up to $Parallelism workers."
-            $task = [Gdns2TcpNativeV20260915R3]::BeginUploadChunksFromSpoolSystem(
+            $task = [Gdns2TcpNativeV20261025R1]::BeginUploadChunksFromSpoolSystem(
                 $Pass, $script:DomainName, $sid, $chunkCount, $effectiveChunkSize, $encodedSize,
                 $encoding, $spoolPath, $Retries, $RetryDelayMs, $Parallelism, $uploadTcp
             )
@@ -1983,7 +2066,7 @@ function Invoke-Upload {
         try {
             while (-not $task.IsCompleted) {
                 try {
-                    $done = [Gdns2TcpNativeV20260915R3]::CompletedUploadChunks
+                    $done = [Gdns2TcpNativeV20261025R1]::CompletedUploadChunks
                     $elapsed = ((Get-Date) - $started).TotalSeconds
                     $bytesDone = [Math]::Min([int64]$done * $effectiveChunkSize, $encodedSize)
                     $rate = if ($elapsed -gt 0) { $bytesDone / $elapsed } else { 0 }
@@ -2023,6 +2106,11 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($DnsServer)) {
         $script:EffectiveDnsServer = $DnsServer.Trim()
         Write-Log -Level 'INFO' -Message "Using explicit DNS server $script:EffectiveDnsServer`:$DnsPort (raw direct DNS path)."
+    }
+    elseif ($UdpOnly) {
+        Import-GdnsNative
+        $script:EffectiveDnsServer = [Gdns2TcpNativeV20261025R1]::GetSystemDnsServer()
+        Write-Log -Level 'INFO' -Message "Using system-configured DNS server $script:EffectiveDnsServer`:$DnsPort (raw UDP-only path)."
     }
     else {
         # Match gdns2tcp-client.exe on Windows: net.DefaultResolver uses the

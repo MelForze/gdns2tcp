@@ -55,7 +55,7 @@ func FuzzParseTXTSegments(f *testing.F) {
 			}
 		}()
 		// Return values ignored — we only care that we don't panic.
-		_, _ = parseTXTSegments(resp, id)
+		_, _ = parseTXTSegments(resp, id, "probe.test.example.com")
 	})
 }
 

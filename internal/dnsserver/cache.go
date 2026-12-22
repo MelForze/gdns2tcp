@@ -359,6 +359,7 @@ func (s *Server) prepareDownloadCache(path string, info os.FileInfo, now time.Ti
 	if buildErr == nil {
 		s.downloadCache[key] = built
 		s.downloadCacheBytes += built.encodedSize
+		s.metrics.CacheBuilds.Add(1)
 		s.touchCacheLocked(key)
 		s.evictDownloadCacheLocked(now)
 	}
@@ -512,10 +513,16 @@ var cacheScratchPool = sync.Pool{
 func (s *Server) readCacheChunks(key string, from, end int, now time.Time) ([]string, error) {
 	s.mu.Lock()
 	entry, ok := s.downloadCache[key]
-	if !ok || from < 0 || end <= from || end > entry.chunkCount {
+	if !ok {
+		s.mu.Unlock()
+		s.metrics.CacheMisses.Add(1)
+		return nil, fmt.Errorf("cache chunk unavailable")
+	}
+	if from < 0 || end <= from || end > entry.chunkCount {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("cache chunk unavailable")
 	}
+	s.metrics.CacheHits.Add(1)
 	entry.lastAccess = now
 	entry.expires = now.Add(s.cacheTTL)
 	persistMeta := entry.lastMetaSave.IsZero() || now.Sub(entry.lastMetaSave) >= cacheMetaTouchInterval

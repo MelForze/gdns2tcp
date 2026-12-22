@@ -13,6 +13,10 @@ type resumeFileLock struct {
 	file *os.File
 }
 
+func tryResumeFileLock(path string) (*resumeFileLock, error) {
+	return acquireResumeFileLock(path, true)
+}
+
 // acquireResumeFileLock takes an exclusive advisory flock on path.
 //
 // Inode re-verification (audit M1b.2 / F-3): after the flock succeeds we

@@ -21,7 +21,9 @@ import (
 
 	"gdns2tcp/internal/codec"
 	secure "gdns2tcp/internal/crypto"
+	"gdns2tcp/internal/dnshelpers"
 	"gdns2tcp/internal/protocol"
+	gproxy "gdns2tcp/internal/proxy"
 
 	"github.com/miekg/dns"
 )
@@ -63,13 +65,20 @@ type Config struct {
 	MaxDownloadBytes       int64
 	AllowProxy             bool
 	SocksNoAuth            bool
-	ProxyMaxConn           int
-	ProxyBufBytes          int
-	ProxyWatchdogWindow    time.Duration
-	CacheDir               string
-	CacheMaxBytes          int64
-	CacheTTL               time.Duration
-	Logger                 *log.Logger
+	// ReverseAllowTargets optionally restricts which TARGET_HOST:TARGET_PORT
+	// endpoints agent-initiated reverse tunnels (rconnect, TIER F) may dial.
+	// Empty keeps the SOCKS trust model (secret holder may dial anything the
+	// server can reach); entries must be "host:port" and are matched exactly.
+	ReverseAllowTargets []string
+	MetricsAddr         string
+	SocksMaxConnPerIP   int
+	ProxyMaxConn        int
+	ProxyBufBytes       int
+	ProxyWatchdogWindow time.Duration
+	CacheDir            string
+	CacheMaxBytes       int64
+	CacheTTL            time.Duration
+	Logger              *log.Logger
 }
 
 type ClientArtifactConfig struct {
@@ -101,7 +110,10 @@ type Server struct {
 	cacheTTL               time.Duration
 	allowProxy             bool
 	socksNoAuth            bool
-	logger                 *log.Logger
+	// reverseAllowTargets is the normalized -reverse-allow-target set; nil
+	// means unset (any well-formed target is allowed).
+	reverseAllowTargets map[string]struct{}
+	logger              *log.Logger
 
 	mu                sync.Mutex
 	downloads         map[string]downloadState
@@ -130,6 +142,7 @@ type Server struct {
 	catalogValid    bool
 	clientTransfers map[string]clientTransfer
 	reverse         *reverseState
+	metrics         *Metrics
 
 	janitorStop      chan struct{}
 	janitorDone      chan struct{}
@@ -257,12 +270,23 @@ func New(cfg Config) (*Server, error) {
 	if cfg.CacheTTL <= 0 {
 		cfg.CacheTTL = DefaultCacheTTL
 	}
+	if cfg.SocksMaxConnPerIP == 0 {
+		cfg.SocksMaxConnPerIP = DefaultSocksMaxConnPerIP
+	}
 	if cfg.MaxClientArtifactBytes <= 0 {
 		cfg.MaxClientArtifactBytes = DefaultMaxClientArtifactBytes
 	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = log.Default()
+	}
+	var reverseAllowTargets map[string]struct{}
+	if len(cfg.ReverseAllowTargets) > 0 {
+		var err error
+		reverseAllowTargets, err = normalizeReverseTargets(cfg.ReverseAllowTargets)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	server := &Server{
@@ -280,6 +304,7 @@ func New(cfg Config) (*Server, error) {
 		cacheTTL:               cfg.CacheTTL,
 		allowProxy:             cfg.AllowProxy,
 		socksNoAuth:            cfg.SocksNoAuth,
+		reverseAllowTargets:    reverseAllowTargets,
 		logger:                 logger,
 		downloads:              make(map[string]downloadState),
 		uploads:                make(map[string]*uploadState),
@@ -294,6 +319,7 @@ func New(cfg Config) (*Server, error) {
 		clientTransfers:        make(map[string]clientTransfer),
 		janitorStop:            make(chan struct{}),
 		janitorDone:            make(chan struct{}),
+		metrics:                newMetrics(),
 	}
 	if err := server.cleanupOrphanCacheFiles(); err != nil {
 		return nil, err
@@ -303,7 +329,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	if cfg.AllowProxy {
-		server.reverse = newReverseState(cfg.ProxyBufBytes, cfg.ProxyMaxConn, cfg.ProxyWatchdogWindow, logger)
+		server.reverse = newReverseState(cfg.ProxyBufBytes, cfg.ProxyMaxConn, cfg.ProxyWatchdogWindow, cfg.SocksMaxConnPerIP, logger)
 	}
 	for _, artifact := range cfg.ClientArtifacts {
 		alias := strings.ToLower(strings.TrimSpace(artifact.Alias))
@@ -395,7 +421,11 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	answer := s.handleTXTOnDomain(q.Name, matchedDomain, clientID(w.RemoteAddr()))
+	// C1 uplink: an axchg write may carry its chunk bundle in the query's
+	// ADDITIONAL TXT record beside the EDNS OPT. Every other command
+	// ignores it; the extraction is cheap and capped so a hostile sender
+	// cannot inflate per-query work.
+	answer := s.handleTXTOnDomainExtra(q.Name, matchedDomain, clientID(w.RemoteAddr()), extractUplinkExtra(q.Name, r.Extra))
 	resp.Answer = append(resp.Answer, &dns.TXT{
 		Hdr: dns.RR_Header{
 			Name:   q.Name,
@@ -433,6 +463,34 @@ func udpResponseLimit(r *dns.Msg) int {
 	return size
 }
 
+// extractUplinkExtra collects the C1 uplink bundle carried in a query's
+// ADDITIONAL section: TXT records under the question name (the agent sends
+// exactly one, owner name a compression pointer to the question), ignoring
+// the EDNS OPT record resolvers may join in. Capped hard — the strings feed
+// one AEAD open per chunk, and only the axchg write path consumes them.
+func extractUplinkExtra(qName string, rrs []dns.RR) [][]byte {
+	var out [][]byte
+	total := 0
+	for _, rr := range rrs {
+		txt, ok := rr.(*dns.TXT)
+		if !ok || txt.Hdr.Class != dns.ClassINET || !strings.EqualFold(txt.Hdr.Name, qName) {
+			continue
+		}
+		// miekg stores TXT character-strings ESCAPED (\DDD / \X for every
+		// byte outside the printable range); the frames below are raw sealed
+		// ciphertext octets, so un-escape exactly like the library's own TXT
+		// packer before walking them.
+		for _, part := range dnshelpers.TXTStringParts(txt.Txt) {
+			if total+len(part) > gproxy.ExtraUplinkMaxRDBytes {
+				return nil
+			}
+			total += len(part)
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
 // handleTXT is the entry point used by direct-invocation tests. It
 // rediscovers the shard suffix itself, then delegates to
 // handleTXTOnDomain. Production traffic reaches handleTXTOnDomain
@@ -451,12 +509,30 @@ func (s *Server) handleTXT(name, client string) []string {
 // downstream always run against s.authDomain (canonical), so the shard
 // the client happened to route through has no effect on auth.
 func (s *Server) handleTXTOnDomain(name, matchedDomain, client string) []string {
+	return s.handleTXTOnDomainExtra(name, matchedDomain, client, nil)
+}
+
+// handleTXTOnDomainExtra is handleTXTOnDomain with the C1 ADDITIONAL-section
+// uplink bundle (nil for the classic presentation).
+func (s *Server) handleTXTOnDomainExtra(name, matchedDomain, client string, extra [][]byte) []string {
 	args, command, ok := parseCommand(name, matchedDomain)
 	if !ok {
 		return []string{"Invalid gdns2tcp request."}
 	}
 	now := time.Now().UTC()
+	s.metrics.QueriesTotal.Add(1)
+	s.metrics.command(command).Add(1)
+	answer := s.dispatchCommand(command, args, now, client, extra)
+	if len(answer) > 0 && answer[0] == authFailedResponse {
+		s.metrics.AuthFailures.Add(1)
+	}
+	return answer
+}
 
+// dispatchCommand routes a validated inbound command to its handler. Split
+// out of handleTXTOnDomain so the metrics wrapper sees the final answer
+// (auth-failure accounting) without touching the per-command handlers.
+func (s *Server) dispatchCommand(command string, args []string, now time.Time, client string, extra [][]byte) []string {
 	switch command {
 	case "test":
 		return s.testConnection(args)
@@ -474,6 +550,8 @@ func (s *Server) handleTXTOnDomain(name, matchedDomain, client string) []string 
 		return s.proxyAgentPoll(args, now, client)
 	case "aopen":
 		return s.proxyAgentOpen(args, now)
+	case "rconnect":
+		return s.proxyAgentConnect(args, now)
 	case "astatus":
 		return s.proxyAgentStatus(args, now)
 	case "aread":
@@ -482,8 +560,26 @@ func (s *Server) handleTXTOnDomain(name, matchedDomain, client string) []string 
 		return s.proxyAgentWrite(args, now)
 	case "aclose":
 		return s.proxyAgentClose(args, now)
+	case "aeof":
+		return s.proxyAgentEOF(args, now)
+	case "adict":
+		// wave7b trace: every terminal reply (not the janitor "OK") gets
+		// logged with the query's cid/offset — this is what makes an
+		// "armed" (client) without a matching "installed" (server) case
+		// attributable instead of inferential: the reply line proves which
+		// branch answered, and the pair (installed, done-reply) is then
+		// auditable per fingerprint.
+		reply := s.proxyAgentDict(args, now)
+		if len(reply) != 1 || reply[0] != "OK" {
+			cid := ""
+			if len(args) > 0 {
+				cid = args[0]
+			}
+			s.logger.Printf("adict reply cid=%s args=%d reply=%q", cid, len(args), strings.Join(reply, "|"))
+		}
+		return reply
 	case "axchg":
-		return s.proxyAgentExchange(args, now)
+		return s.proxyAgentExchange(args, now, extra)
 	case "uinit":
 		return s.uploadInit(args, now)
 	case "u":
@@ -694,6 +790,7 @@ func (s *Server) downloadInit(args []string, now time.Time) []string {
 	s.mu.Unlock()
 
 	s.logger.Printf("prepared streamed download %q as %s in %d chunks", filename, sid, state.chunkCount)
+	s.metrics.DownloadsInitiated.Add(1)
 	return []string{strconv.Itoa(state.chunkCount)}
 }
 
@@ -1052,6 +1149,11 @@ func (s *Server) uploadChunk(args []string, now time.Time) []string {
 			}()
 			return s.finishUpload(sid, state)
 		}()
+		if result == "-1" {
+			s.metrics.UploadsCompleted.Add(1)
+		} else {
+			s.metrics.UploadsFailed.Add(1)
+		}
 		s.mu.Lock()
 		completion.result = result
 		completion.expires = time.Now().UTC().Add(transferTTL)
@@ -1886,3 +1988,7 @@ func safeDouble(value int64) int64 {
 	}
 	return value * 2
 }
+
+// DefaultSocksMaxConnPerIP is the per-source-IP concurrent-connection cap
+// applied on the SOCKS5 listener unless -socks-max-conn-per-ip overrides it.
+const DefaultSocksMaxConnPerIP = 32

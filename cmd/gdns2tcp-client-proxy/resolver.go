@@ -7,22 +7,37 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
 const retryBackoff = 250 * time.Millisecond
 
 type txtResolver struct {
-	server  string
-	port    string
-	retries int
-	useTCP  bool
-	timeout time.Duration
-	pool    *udpPool
-	tcpPool *tcpPool
+	rtt             queryRTTEstimator
+	budgetMu        sync.Mutex
+	responseBudget  int
+	budgetSuccesses int
+	server          string
+	port            string
+	retries         int
+	useTCP          bool
+	timeout         time.Duration
+	pool            *udpPool
+	tcpPool         *tcpPool
+	// metrics collects operational counters (A3); nil in unit tests and
+	// every method on it is nil-safe.
+	metrics *agentMetrics
 	// hostPort is the pre-joined server:port, computed once at construction
 	// to avoid net.JoinHostPort allocations on the fallback exchange paths.
 	hostPort string
+	// hedgeHostPort is the optional -ds2 target for delayed duplicate
+	// queries (empty = duplicate against the primary server). Hedge pools
+	// mirror the primary transport so a hedge costs one round-trip, not a
+	// fresh dial.
+	hedgeHostPort string
+	hedgePool     *udpPool
+	hedgeTCPPool  *tcpPool
 }
 
 func newTxtResolver(cfg config) *txtResolver {
@@ -37,17 +52,35 @@ func newTxtResolver(cfg config) *txtResolver {
 		retries:  cfg.retries,
 		useTCP:   cfg.tcp,
 		timeout:  5 * time.Second,
+		metrics:  cfg.metrics,
 		hostPort: net.JoinHostPort(server, port),
 	}
 	addr := r.hostPort
+	// TCP fan-out: -tcp-pool overrides, otherwise the auto default
+	// (tcpPoolConns, sized to the default axchg worker count). Each socket
+	// multiplexes concurrent exchanges over ONE TCP stream, and a
+	// retransmit stall co-queues everyone on that socket — fewer sockets
+	// than workers means visible HoL under loss.
+	tcpPoolSize := cfg.tcpPoolSize
+	if tcpPoolSize <= 0 {
+		tcpPoolSize = tcpPoolConns
+	}
 	if cfg.tcp {
 		// Lazy-dial inside tcpPool: connections aren't opened until first
 		// exchange. This keeps newTxtResolver cheap and lets startup proceed
 		// even if the DNS server isn't reachable yet.
-		r.tcpPool = newTCPPool(addr)
+		r.tcpPool = newTCPPoolSized(addr, tcpPoolSize)
 	} else {
 		if p, err := newUDPPool(addr); err == nil {
 			r.pool = p
+		}
+	}
+	if hedgeAddr := net.JoinHostPort(strings.TrimSpace(cfg.dnsServer2), strings.TrimSpace(cfg.dnsPort2)); strings.TrimSpace(cfg.dnsServer2) != "" {
+		r.hedgeHostPort = hedgeAddr
+		if cfg.tcp {
+			r.hedgeTCPPool = newTCPPoolSized(hedgeAddr, tcpPoolSize)
+		} else if p, err := newUDPPool(hedgeAddr); err == nil {
+			r.hedgePool = p
 		}
 	}
 	return r
@@ -62,6 +95,12 @@ func (r *txtResolver) close() {
 	}
 	if r.tcpPool != nil {
 		r.tcpPool.close()
+	}
+	if r.hedgePool != nil {
+		r.hedgePool.close()
+	}
+	if r.hedgeTCPPool != nil {
+		r.hedgeTCPPool.close()
 	}
 }
 
@@ -147,11 +186,8 @@ func (r *txtResolver) queryOnce(name string) ([]string, error) {
 }
 
 func (r *txtResolver) queryOnceTimeout(name string, timeout time.Duration) ([]string, error) {
-	resp, id, err := r.exchangeNameTimeout(name, timeout)
-	if err != nil {
-		return nil, err
-	}
-	return parseTXTSegments(resp, id)
+	_, segments, err := r.queryResponseTimeoutCancel(name, nil, timeout, nil)
+	return segments, err
 }
 
 // probeAuthoritative sends one ordinary protocol query and inspects AA in the
@@ -160,11 +196,7 @@ func (r *txtResolver) queryOnceTimeout(name string, timeout time.Duration) ([]st
 // worker fan-out so a system/public resolver is not flooded like a direct
 // server connection.
 func (r *txtResolver) probeAuthoritative(name string) (bool, error) {
-	resp, id, err := r.exchangeName(name)
-	if err != nil {
-		return false, err
-	}
-	segments, err := parseTXTSegments(resp, id)
+	resp, segments, err := r.queryResponseTimeoutCancel(name, nil, r.timeout, nil)
 	if err != nil {
 		return false, err
 	}
@@ -184,6 +216,9 @@ func (r *txtResolver) exchangeName(name string) ([]byte, uint16, error) {
 }
 
 func (r *txtResolver) exchangeNameTimeout(name string, timeout time.Duration) ([]byte, uint16, error) {
+	return r.exchangeNameTimeoutCancel(name, nil, timeout, nil)
+}
+func (r *txtResolver) exchangeNameTimeoutCancel(name string, extra [][]byte, timeout time.Duration, cancel <-chan struct{}) ([]byte, uint16, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -192,31 +227,67 @@ func (r *txtResolver) exchangeNameTimeout(name string, timeout time.Duration) ([
 	if r.server == "" {
 		return nil, 0, errors.New("dns-server is required")
 	}
+	return r.exchangeNameVia(name, extra, r.hostPort, r.tcpPool, r.pool, timeout, cancel)
+}
+
+// exchangeNameHedgeTimeoutCancel runs the same query against the hedge
+// target (-ds2 pools when configured, otherwise the primary pools — a
+// duplicate that survives random loss). Each attempt gets its own DNS
+// transaction ID, so late answers match their own waiter and are dropped
+// cleanly after the winner returns.
+func (r *txtResolver) exchangeNameHedgeTimeoutCancel(name string, extra [][]byte, timeout time.Duration, cancel <-chan struct{}) ([]byte, uint16, error) {
+	if r.hedgeHostPort != "" {
+		return r.exchangeNameVia(name, extra, r.hedgeHostPort, r.hedgeTCPPool, r.hedgePool, timeout, cancel)
+	}
+	return r.exchangeNameVia(name, extra, r.hostPort, r.tcpPool, r.pool, timeout, cancel)
+}
+
+// exchangeNameVia performs one raw DNS exchange. `extra` carries the C1
+// ADDITIONAL-section uplink bundle (nil = plain query): every presentation
+// of an exchange — primary, hedge, transport retry — sends the SAME framed
+// ciphertexts, which is what keeps a retried awrite run idempotent.
+func (r *txtResolver) exchangeNameVia(name string, extra [][]byte, hostPort string, tpool *tcpPool, upool *udpPool, timeout time.Duration, cancel <-chan struct{}) ([]byte, uint16, error) {
 	// ID=0 is fine on pool paths — reserveDNSIDLocked overwrites q[0:2]
 	// with a per-conn counter. Only the fallback exchangeTCP/exchangeUDP
 	// paths need a real random ID; we set one there.
 	qbufPtr := getDNSQueryBuf()
 	defer putDNSQueryBuf(qbufPtr)
-	q, err := buildTXTQueryInto(*qbufPtr, name, 0)
+	q, err := buildTXTQueryExtraInto(*qbufPtr, name, 0, extra)
 	if err != nil {
 		return nil, 0, err
 	}
 	*qbufPtr = q
 	var resp []byte
 	switch {
-	case r.useTCP && r.tcpPool != nil:
-		resp, err = r.tcpPool.exchange(q, timeout)
+	case r.useTCP && tpool != nil:
+		if cancel == nil {
+			resp, err = tpool.exchange(q, timeout)
+		} else {
+			idx := int(tpool.next.Add(1)-1) % len(tpool.conns)
+			resp, err = tpool.conns[idx].exchangeCancel(q, timeout, cancel)
+		}
 	case r.useTCP:
 		binary.BigEndian.PutUint16(q[:2], randomDNSID())
-		resp, err = exchangeTCP(r.hostPort, q, timeout)
-	case r.pool != nil:
-		resp, err = r.pool.exchange(q, timeout)
+		resp, err = exchangeTCP(hostPort, q, timeout)
+	case upool != nil:
+		idx := int(upool.next.Add(1)-1) % len(upool.conns)
+		resp, err = upool.conns[idx].exchangeCancel(q, timeout, cancel)
 	default:
 		binary.BigEndian.PutUint16(q[:2], randomDNSID())
-		resp, err = exchangeUDP(r.hostPort, q, timeout)
+		resp, err = exchangeUDP(hostPort, q, timeout)
 	}
 	if err != nil {
 		return nil, 0, err
 	}
 	return resp, binary.BigEndian.Uint16(q[:2]), nil
+}
+
+func (r *txtResolver) queryStringsNoRetryCancel(name string, extra [][]byte, cancel <-chan struct{}) ([]string, error) {
+	select {
+	case <-cancel:
+		return nil, context.Canceled
+	default:
+	}
+	_, segments, err := r.queryResponseTimeoutCancel(name, extra, r.timeout, cancel)
+	return segments, err
 }

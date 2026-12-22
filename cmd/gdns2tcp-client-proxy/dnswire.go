@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"gdns2tcp/internal/dnshelpers"
+	gproxy "gdns2tcp/internal/proxy"
 )
 
 const dnsTypeTXT uint16 = 16
@@ -24,6 +26,10 @@ var errDNSResponseTruncated = errors.New("DNS response truncated (TC=1)")
 // single aread/axchg response can carry ~28 base64 chunks in one UDP
 // datagram. If you tunnel through a 4 KB-capped resolver, use -tcp.
 const ednsUDPBufferSize uint16 = 8192
+
+// C1 ADDITIONAL-section uplink lives in internal/proxy/extra_uplink.go —
+// the agent and the server share one framing ([u16be len][ciphertext] carved
+// into ≤254-byte character-strings).
 
 var rcodeNames = map[byte]string{
 	0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED",
@@ -88,6 +94,46 @@ func buildTXTQuery(name string, id uint16) ([]byte, error) {
 // have a different backing array if buf grew). Caller passes a pooled
 // buffer from getDNSQueryBuf when on the hot path.
 func buildTXTQueryInto(buf []byte, name string, id uint16) ([]byte, error) {
+	return buildTXTQueryARCount(buf, name, id, 1)
+}
+
+// buildTXTQueryExtraInto is buildTXTQueryInto plus ONE useful TXT record in
+// the ADDITIONAL section beside the EDNS OPT (C1 uplink): extraChunks are
+// the sealed awrite ciphertexts of the run, framed by the shared
+// gproxy.EncodeExtraUplinkFrames. The record's owner name is a 2-byte
+// compression pointer to the question name, so the only added wire cost is
+// the bundle itself. Passing no chunks builds a plain query.
+func buildTXTQueryExtraInto(buf []byte, name string, id uint16, extraChunks [][]byte) ([]byte, error) {
+	if len(extraChunks) == 0 {
+		return buildTXTQueryARCount(buf, name, id, 1)
+	}
+	strs, err := gproxy.EncodeExtraUplinkFrames(extraChunks)
+	if err != nil {
+		return nil, err
+	}
+	rdlen := 0
+	for _, s := range strs {
+		rdlen += 1 + len(s)
+	}
+	q, err := buildTXTQueryARCount(buf, name, id, 2)
+	if err != nil {
+		return nil, err
+	}
+	// RR: name=0xC00C compression pointer -> question, type TXT, class IN, TTL 0.
+	rr := make([]byte, 0, 16+rdlen)
+	rr = append(rr, 0xC0, 0x0C)
+	rr = append(rr, 0, 16, 0, 1, 0, 0, 0, 0)
+	rr = append(rr, byte(rdlen>>8), byte(rdlen))
+	for _, s := range strs {
+		rr = append(rr, byte(len(s)))
+		rr = append(rr, s...)
+	}
+	return append(q, rr...), nil
+}
+
+// buildTXTQueryARCount is buildTXTQueryInto with an explicit ARCOUNT: 1 for
+// the lone EDNS OPT record, 2 when a useful ADDITIONAL record rides along.
+func buildTXTQueryARCount(buf []byte, name string, id uint16, arcount uint16) ([]byte, error) {
 	name = strings.TrimSuffix(name, ".")
 	if len(name) > 253 {
 		return nil, fmt.Errorf("DNS name too long: %d bytes", len(name))
@@ -96,7 +142,7 @@ func buildTXTQueryInto(buf []byte, name string, id uint16) ([]byte, error) {
 	binary.BigEndian.PutUint16(hdr[0:2], id)
 	hdr[2] = 0x01
 	binary.BigEndian.PutUint16(hdr[4:6], 1)
-	binary.BigEndian.PutUint16(hdr[10:12], 1)
+	binary.BigEndian.PutUint16(hdr[10:12], arcount)
 	buf = append(buf, hdr[:]...)
 	for _, label := range strings.Split(name, ".") {
 		if label == "" {
@@ -122,35 +168,68 @@ func buildTXTQueryInto(buf []byte, name string, id uint16) ([]byte, error) {
 
 // parseTXTSegments preserves the character-string boundaries so apoll's
 // "OPEN <cid> <target>" and aread's "DATA <seq>" marker stay distinct from
-// the payload chunks that follow.
-func parseTXTSegments(resp []byte, expectID uint16) ([]string, error) {
+// the payload chunks that follow.  The response is validated against the
+// query it answers — transaction ID, QR bit and the question section — so a
+// forwarding resolver that jumbles parallel answers cannot feed another
+// query's payload into this tunnel exchange (only the 16-bit ID would
+// otherwise distinguish them).
+func parseTXTSegments(resp []byte, expectID uint16, expectName string) ([]string, error) {
+	segs, _, err := parseTXTSegmentsExtra(resp, expectID, expectName)
+	return segs, err
+}
+
+// parseTXTSegmentsExtra is parseTXTSegments plus the section walk the plain
+// parser never did (C1 contract: "ARCOUNT/Extra of the response is not read
+// today — add it"): authority and additional RRs are traversed and their TXT
+// character-strings returned. The tunnel deliberately does NOT feed them
+// into the read stream — uplink is C1's only direction here, and downlink
+// data is carried, ordered and AEAD-authenticated in ANSWER alone — but a
+// response can now be inspected end-to-end and a future downlink-in-Extra
+// speaker has a parser to build on. The trailing walk is LENIENT on purpose:
+// a forwarding resolver that mangles what it appends must not cost the round
+// (the validated payload is the ANSWER section).
+func parseTXTSegmentsExtra(resp []byte, expectID uint16, expectName string) ([]string, []string, error) {
 	if len(resp) < 12 {
-		return nil, errors.New("DNS response too short")
+		return nil, nil, errors.New("DNS response too short")
 	}
 	if binary.BigEndian.Uint16(resp[0:2]) != expectID {
-		return nil, errors.New("DNS ID mismatch")
+		return nil, nil, errors.New("DNS ID mismatch")
+	}
+	if resp[2]&0x80 == 0 {
+		return nil, nil, errors.New("DNS message is not a response")
 	}
 	if rcode := resp[3] & 0x0F; rcode != 0 {
 		name := rcodeNames[rcode]
 		if name == "" {
 			name = fmt.Sprintf("rcode=%d", rcode)
 		}
-		return nil, fmt.Errorf("DNS response code %s", name)
+		return nil, nil, fmt.Errorf("DNS response code %s", name)
 	}
 	if resp[2]&0x02 != 0 {
-		return nil, fmt.Errorf("%w; use -tcp", errDNSResponseTruncated)
+		return nil, nil, fmt.Errorf("%w; use -tcp", errDNSResponseTruncated)
 	}
 	qdcount := int(binary.BigEndian.Uint16(resp[4:6]))
 	ancount := int(binary.BigEndian.Uint16(resp[6:8]))
+	nscount := int(binary.BigEndian.Uint16(resp[8:10]))
+	arcount := int(binary.BigEndian.Uint16(resp[10:12]))
 	pos := 12
+	if qdcount < 1 {
+		return nil, nil, errors.New("DNS response has no question section")
+	}
 	for range qdcount {
+		nameStart := pos
 		var err error
 		pos, err = skipDNSName(resp, pos)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if pos+4 > len(resp) {
-			return nil, errors.New("truncated question")
+			return nil, nil, errors.New("truncated question")
+		}
+		if nameStart == 12 {
+			if err := checkResponseQuestion(resp, nameStart, pos, expectName); err != nil {
+				return nil, nil, err
+			}
 		}
 		pos += 4
 	}
@@ -163,10 +242,10 @@ func parseTXTSegments(resp []byte, expectID uint16) ([]string, error) {
 		var err error
 		pos, err = skipDNSName(resp, pos)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if pos+10 > len(resp) {
-			return nil, errors.New("truncated RR header")
+			return nil, nil, errors.New("truncated RR header")
 		}
 		rtype := binary.BigEndian.Uint16(resp[pos : pos+2])
 		pos += 8
@@ -174,7 +253,7 @@ func parseTXTSegments(resp []byte, expectID uint16) ([]string, error) {
 		pos += 2
 		end := pos + rdlen
 		if end > len(resp) {
-			return nil, errors.New("truncated RDATA")
+			return nil, nil, errors.New("truncated RDATA")
 		}
 		if rtype == dnsTypeTXT {
 			p := pos
@@ -182,7 +261,7 @@ func parseTXTSegments(resp []byte, expectID uint16) ([]string, error) {
 				sl := int(resp[p])
 				p++
 				if p+sl > end {
-					return nil, errors.New("malformed TXT character-string")
+					return nil, nil, errors.New("malformed TXT character-string")
 				}
 				out = append(out, string(resp[p:p+sl]))
 				p += sl
@@ -191,9 +270,49 @@ func parseTXTSegments(resp []byte, expectID uint16) ([]string, error) {
 		pos = end
 	}
 	if len(out) == 0 {
-		return nil, errors.New("no TXT response")
+		return nil, nil, errors.New("no TXT response")
 	}
-	return out, nil
+	var extra []string
+	pos, extra = walkExtraSectionTXT(resp, pos, nscount+arcount)
+	return out, extra, nil
+}
+
+// walkExtraSectionTXT skips `count` RRs starting at pos and returns the TXT
+// character-strings found in them. Structural trouble stops the walk
+// without an error: the payload above is already validated, and what a
+// resolver appends is not this tunnel's contract to police.
+func walkExtraSectionTXT(resp []byte, pos, count int) (int, []string) {
+	var extra []string
+	for range count {
+		next, err := skipDNSName(resp, pos)
+		if err != nil {
+			return pos, extra
+		}
+		if next+10 > len(resp) {
+			return pos, extra
+		}
+		rtype := binary.BigEndian.Uint16(resp[next : next+2])
+		rdlen := int(binary.BigEndian.Uint16(resp[next+8 : next+10]))
+		next += 10
+		end := next + rdlen
+		if end > len(resp) {
+			return pos, extra
+		}
+		if rtype == dnsTypeTXT {
+			p := next
+			for p < end {
+				sl := int(resp[p])
+				p++
+				if p+sl > end {
+					return pos, extra
+				}
+				extra = append(extra, string(resp[p:p+sl]))
+				p += sl
+			}
+		}
+		pos = end
+	}
+	return pos, extra
 }
 
 func skipDNSName(buf []byte, pos int) (int, error) {
@@ -218,6 +337,70 @@ func skipDNSName(buf []byte, pos int) (int, error) {
 		pos = next
 	}
 	return 0, errors.New("unterminated DNS name")
+}
+
+// decodeDNSName decodes a (possibly compressed) DNS name at pos with a small
+// compression-pointer hop budget so a garbled message cannot spin the decoder.
+func decodeDNSName(buf []byte, pos int) (string, error) {
+	var sb strings.Builder
+	hops := 0
+	for {
+		if pos >= len(buf) {
+			return "", errors.New("truncated DNS name")
+		}
+		b := buf[pos]
+		switch {
+		case b == 0:
+			return sb.String(), nil
+		case b&0xC0 == 0xC0:
+			if pos+1 >= len(buf) {
+				return "", errors.New("truncated name pointer")
+			}
+			hops++
+			if hops > 4 {
+				return "", errors.New("excessive name pointer hops")
+			}
+			pos = int(binary.BigEndian.Uint16(buf[pos:pos+2]) & 0x3FFF)
+		case b&0xC0 != 0:
+			return "", errors.New("invalid label length byte")
+		default:
+			next := pos + 1 + int(b)
+			if next > len(buf) {
+				return "", errors.New("truncated label")
+			}
+			if sb.Len() > 0 {
+				sb.WriteByte('.')
+			}
+			sb.Write(buf[pos+1 : next])
+			pos = next
+		}
+	}
+}
+
+// checkResponseQuestion verifies the first question is the one this tunnel
+// exchange asked (case/trailing-dot-insensitive), type TXT class IN.
+func checkResponseQuestion(resp []byte, nameStart, qtypePos int, expectName string) error {
+	got, err := decodeDNSName(resp, nameStart)
+	if err != nil {
+		return err
+	}
+	if qtypePos+4 > len(resp) {
+		return errors.New("truncated question")
+	}
+	qtype := binary.BigEndian.Uint16(resp[qtypePos : qtypePos+2])
+	qclass := binary.BigEndian.Uint16(resp[qtypePos+2 : qtypePos+4])
+	if qtype != dnsTypeTXT || qclass != 1 {
+		return fmt.Errorf("DNS question type mismatch: got %d/%d, want %d/1", qtype, qclass, dnsTypeTXT)
+	}
+	g := strings.TrimSuffix(got, ".")
+	e := strings.TrimSuffix(expectName, ".")
+	if e == "" {
+		return errors.New("expected question name is empty")
+	}
+	if !strings.EqualFold(g, e) {
+		return fmt.Errorf("DNS question mismatch: response for %q, want %q", got, expectName)
+	}
+	return nil
 }
 
 func exchangeUDP(addr string, q []byte, timeout time.Duration) ([]byte, error) {
@@ -304,7 +487,8 @@ func dialUDPConn(addr string, timeout time.Duration) (*net.UDPConn, error) {
 // previous read/write error. Caller must hold e.mu.
 func (e *udpConnEntry) ensureLocked(timeout time.Duration) error {
 	if e.shutdown {
-		return errors.New("udp pool closed")
+		// Pool shutdown is permanent: the resolver is gone, no retry heals it.
+		return &fatalAxchgError{msg: "udp pool closed"}
 	}
 	if e.conn != nil && !e.closed {
 		return nil
@@ -378,6 +562,9 @@ func (p *udpPool) exchange(q []byte, timeout time.Duration) ([]byte, error) {
 }
 
 func (e *udpConnEntry) exchange(q []byte, timeout time.Duration) ([]byte, error) {
+	return e.exchangeCancel(q, timeout, nil)
+}
+func (e *udpConnEntry) exchangeCancel(q []byte, timeout time.Duration, cancel <-chan struct{}) ([]byte, error) {
 	ch := make(chan []byte, 1)
 	e.mu.Lock()
 	if err := e.ensureLocked(timeout); err != nil {
@@ -416,6 +603,11 @@ func (e *udpConnEntry) exchange(q []byte, timeout time.Duration) ([]byte, error)
 			return nil, errors.New("udp pool closed during exchange")
 		}
 		return resp, nil
+	case <-cancel:
+		e.mu.Lock()
+		dnshelpers.DeletePendingIfOwnedLocked(e.pending, id, ch)
+		e.mu.Unlock()
+		return nil, context.Canceled
 	case <-timer.C:
 		e.mu.Lock()
 		dnshelpers.DeletePendingIfOwnedLocked(e.pending, id, ch)
@@ -483,19 +675,72 @@ func exchangeTCP(addr string, q []byte, timeout time.Duration) ([]byte, error) {
 //
 // One-shot exchangeTCP above pays a fresh TCP handshake per query, which
 // negates the whole point of using -tcp for the bigger payload budget. The
-// pool keeps a small fan-out of long-lived TCP-DNS connections; each is
-// written under its own mutex, replies are routed back by DNS-ID via a
-// per-conn readLoop. Two conns by default round-robin around head-of-line
-// blocking in TCP (a slow large reply on one socket doesn't stall the other).
+// pool keeps a fan-out of long-lived TCP-DNS connections; each is written
+// under its own mutex, replies are routed back by DNS-ID via a per-conn
+// readLoop with its own per-id pipelining (independent readLoop + pending
+// map), so adding conns linearly reduces head-of-line contention when
+// axchgWorkers keep many round-trips in flight — a slow large reply on one
+// socket doesn't stall the others.
 
-// tcpPoolConns is the fan-out across persistent TCP DNS connections. Each
-// connection has its own per-id pipelining (independent readLoop + pending
-// map), so adding conns linearly reduces HoL contention when axchgWorkers
-// keep many round-trips in flight. 16 connections give each worker
-// (cap=32) two slots before HoL queueing — empirically necessary to
-// avoid stalls on sustained 50 MB+ TCP-DNS bulk transfers where one
-// slow query on a conn drags the rest behind it.
-const tcpPoolConns = 16
+// tcpPoolConns is the auto fan-out across persistent TCP DNS connections
+// (also the sizing reference point). Each connection multiplexes arbitrary
+// concurrent exchanges by transaction ID, but the per-conn read loop still
+// serializes frame dispatch and all its in-flight exchanges share ONE lossy
+// TCP stream — 16 sockets with 32 axchg workers left visible HoL pressure,
+// so the auto default equals the default worker count. -tcp-pool overrides
+// it for experiments or constrained resolvers.
+const tcpPoolConns = 32
+
+const (
+	tcpPoolMinConns = 2
+	tcpPoolMaxConns = 128
+)
+
+func newTCPPool(addr string) *tcpPool {
+	return newTCPPoolSized(addr, 0)
+}
+
+// newTCPPoolSized builds a TCP-DNS pool with an explicit fan-out. size <= 0
+// means the auto default (tcpPoolConns); values outside [tcpPoolMinConns,
+// tcpPoolMaxConns] are clamped so a fat-fingered flag can neither deadlock a
+// resolver nor spawn unbounded sockets.
+func newTCPPoolSized(addr string, size int) *tcpPool {
+	if size <= 0 {
+		size = tcpPoolConns
+	}
+	if size < tcpPoolMinConns {
+		size = tcpPoolMinConns
+	}
+	if size > tcpPoolMaxConns {
+		size = tcpPoolMaxConns
+	}
+	p := &tcpPool{
+		addr: addr, closeDone: make(chan struct{}),
+		dial: func(a string, t time.Duration) (net.Conn, error) { return net.DialTimeout("tcp", a, t) },
+	}
+	p.conns = make([]*tcpConnEntry, size)
+	for i := range p.conns {
+		p.conns[i] = &tcpConnEntry{parent: p, pending: make(map[uint16]chan []byte), nextID: randomDNSID()}
+	}
+	return p
+}
+
+// warm pre-dials every pool socket in the background (best-effort). Dial
+// latency is otherwise paid inside the first axchg round of each socket; a
+// freshly opened tunnel's first bytes shouldn't eat N sequential dials.
+// Goroutines track tcpPool.wg so close() cannot race a half-open dial.
+func (p *tcpPool) warm(timeout time.Duration) {
+	for _, e := range p.conns {
+		e := e
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			_ = e.ensure(timeout)
+		}()
+	}
+}
 
 type tcpConnEntry struct {
 	parent     *tcpPool
@@ -518,18 +763,6 @@ type tcpPool struct {
 	closeDone chan struct{}
 }
 
-func newTCPPool(addr string) *tcpPool {
-	p := &tcpPool{
-		addr: addr, closeDone: make(chan struct{}),
-		dial: func(a string, t time.Duration) (net.Conn, error) { return net.DialTimeout("tcp", a, t) },
-	}
-	p.conns = make([]*tcpConnEntry, tcpPoolConns)
-	for i := range p.conns {
-		p.conns[i] = &tcpConnEntry{parent: p, pending: make(map[uint16]chan []byte), nextID: randomDNSID()}
-	}
-	return p
-}
-
 // ensure makes sure entry has an open TCP connection, redialing if needed.
 // Caller must hold entry.mu. Returns an error if the redial fails — caller
 // returns it to the exchange invoker, who may retry on another conn.
@@ -537,7 +770,7 @@ func (e *tcpConnEntry) ensure(timeout time.Duration) error {
 	e.parent.mu.Lock()
 	if e.parent.closed {
 		e.parent.mu.Unlock()
-		return errors.New("tcp pool closed")
+		return &fatalAxchgError{msg: "tcp pool closed"}
 	}
 	if e.conn != nil && !e.closed {
 		e.parent.mu.Unlock()
@@ -570,7 +803,7 @@ func (e *tcpConnEntry) ensure(timeout time.Duration) error {
 	if e.parent.closed {
 		e.parent.mu.Unlock()
 		_ = conn.Close()
-		return errors.New("tcp pool closed")
+		return &fatalAxchgError{msg: "tcp pool closed"}
 	}
 	e.conn = conn
 	e.closed = false
@@ -631,6 +864,9 @@ func (e *tcpConnEntry) readLoop(conn net.Conn, generation uint64) {
 // concurrent readers from readLoop dispatch responses without blocking new
 // writes.
 func (e *tcpConnEntry) exchange(q []byte, timeout time.Duration) ([]byte, error) {
+	return e.exchangeCancel(q, timeout, nil)
+}
+func (e *tcpConnEntry) exchangeCancel(q []byte, timeout time.Duration, cancel <-chan struct{}) ([]byte, error) {
 	if len(q) < 2 {
 		return nil, errors.New("query too short")
 	}
@@ -683,6 +919,11 @@ func (e *tcpConnEntry) exchange(q []byte, timeout time.Duration) ([]byte, error)
 			return nil, errors.New("tcp pool conn closed during exchange")
 		}
 		return resp, nil
+	case <-cancel:
+		e.mu.Lock()
+		dnshelpers.DeletePendingIfOwnedLocked(e.pending, id, ch)
+		e.mu.Unlock()
+		return nil, context.Canceled
 	case <-timer.C:
 		e.mu.Lock()
 		dnshelpers.DeletePendingIfOwnedLocked(e.pending, id, ch)
@@ -705,25 +946,30 @@ func writeAll(conn net.Conn, data []byte) error {
 	return nil
 }
 
-// exchange picks a conn round-robin and tries one re-pick on failure. Two
-// conns are usually enough to absorb a transient failure on one socket
-// without bouncing the call to the caller.
+// exchange picks a conn round-robin. A dead or dying socket falls through to
+// one re-pick on the next conn (two conns are usually enough to absorb a
+// transient failure without bouncing the call to the caller). A timed-out
+// exchange is deliberately NOT retried here: the answer was already waited
+// out for one full deadline, a second socket would burn another deadline —
+// doubling the cost of every loss — and hide the true per-attempt timing from
+// the RTO estimator. Timeout recovery belongs to the caller (retry budget +
+// adaptive RTO), which can also rotate the shard suffix.
 func (p *tcpPool) exchange(q []byte, timeout time.Duration) ([]byte, error) {
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()
 	if closed {
-		return nil, errors.New("tcp pool closed")
+		return nil, &fatalAxchgError{msg: "tcp pool closed"}
 	}
 	if len(p.conns) == 0 {
-		return nil, errors.New("tcp pool empty")
+		return nil, &fatalAxchgError{msg: "tcp pool empty"}
 	}
 	first := int(p.next.Add(1)-1) % len(p.conns)
 	resp, err := p.conns[first].exchange(q, timeout)
 	if err == nil {
 		return resp, nil
 	}
-	if len(p.conns) == 1 {
+	if len(p.conns) == 1 || isExchangeDeadline(err) || errors.Is(err, context.Canceled) {
 		return nil, err
 	}
 	second := (first + 1) % len(p.conns)

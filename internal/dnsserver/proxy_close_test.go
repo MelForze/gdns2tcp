@@ -66,8 +66,9 @@ func TestCollectAxchgReadRedeliversLostChunkBeforeCLOSED(t *testing.T) {
 
 	// 1. First axchg drains the chunk: seq 1 is retained in outbound until
 	// the agent acks it. Simulates a delivered response.
+	base := time.Now().UTC()
 	nonce1 := uint64(1)
-	resp1 := s.proxyAgentExchange(axchgReadArgs(rc.sessionKey, cid, nonce1, 0), time.Now().UTC())
+	resp1 := s.proxyAgentExchange(axchgReadArgs(rc.sessionKey, cid, nonce1, 0), base, nil)
 	if len(resp1) < 2 || resp1[0] != "ACK 0" || !strings.HasPrefix(resp1[1], "DATA 1") {
 		t.Fatalf("first axchg=%v, want [ACK 0 DATA 1 …]", resp1)
 	}
@@ -79,18 +80,31 @@ func TestCollectAxchgReadRedeliversLostChunkBeforeCLOSED(t *testing.T) {
 		t.Fatalf("chunk 1 payload=%q, want %q", decoded1, payload)
 	}
 
-	// 2. The agent never received the response for its next poll (lost in
-	// transit); the operator half-closed in the meantime. The next axchg
-	// must re-deliver chunk 1, never CLOSED.
+	// 2. The agent's ACK for seq 1 is still in flight (it rides a later
+	// request) and the operator half-closed. While the retransmit timer has
+	// not yet elapsed the chunk is merely retained — the poll answers EMPTY,
+	// never CLOSED and never a duplicate copy (O3: an ACK-in-flight chunk
+	// must not be re-pulled).
 	rc.mu.Lock()
 	rc.opClosed = true
 	rc.mu.Unlock()
 	nonce2 := uint64(2)
-	resp2 := s.proxyAgentExchange(axchgReadArgs(rc.sessionKey, cid, nonce2, 0), time.Now().UTC())
-	if len(resp2) < 2 || resp2[0] != "ACK 0" || !strings.HasPrefix(resp2[1], "DATA 1") {
-		t.Fatalf("lost-chunk axchg=%v, want re-delivered [ACK 0 DATA 1 …] (stranded gap → stream truncation)", resp2)
+	resp2 := s.proxyAgentExchange(axchgReadArgs(rc.sessionKey, cid, nonce2, 0), base.Add(time.Millisecond), nil)
+	if len(resp2) < 2 || resp2[0] != "ACK 0" {
+		t.Fatalf("in-window axchg head=%v, want ACK 0", resp2)
 	}
-	decoded2, err := decodeAxchgData(rc, resp2, 1)
+	if strings.HasPrefix(resp2[1], "DATA ") || resp2[1] == "CLOSED" {
+		t.Fatalf("in-window axchg read=%v, want EMPTY (retained chunk, ACK in flight)", resp2[1])
+	}
+
+	// The response really was lost: past the retransmit window the retained
+	// chunk must be re-delivered — never CLOSED on top of a stranded gap
+	// ("stream truncated at seq N, K chunks lost" → silent target data loss).
+	resp3 := s.proxyAgentExchange(axchgReadArgs(rc.sessionKey, cid, 3, 0), base.Add(time.Second), nil)
+	if len(resp3) < 2 || resp3[0] != "ACK 0" || !strings.HasPrefix(resp3[1], "DATA 1") {
+		t.Fatalf("lost-chunk axchg=%v, want re-delivered [ACK 0 DATA 1 …] (stranded gap → stream truncation)", resp3)
+	}
+	decoded2, err := decodeAxchgData(rc, resp3, 1)
 	if err != nil {
 		t.Fatalf("decode re-delivered chunk: %v", err)
 	}
@@ -100,13 +114,12 @@ func TestCollectAxchgReadRedeliversLostChunkBeforeCLOSED(t *testing.T) {
 
 	// 3. The agent acks the highest contiguous written seq; the retained
 	// chunk is released, and only then may the poll surface CLOSED.
-	nonce3 := uint64(3)
-	resp3 := s.proxyAgentExchange(axchgReadArgs(rc.sessionKey, cid, nonce3, 1), time.Now().UTC())
-	if len(resp3) < 1 || resp3[0] != "ACK 0" {
-		t.Fatalf("acked axchg head=%v, want ACK 0", resp3)
+	resp4 := s.proxyAgentExchange(axchgReadArgs(rc.sessionKey, cid, 4, 1), base.Add(2*time.Second), nil)
+	if len(resp4) < 1 || resp4[0] != "ACK 0" {
+		t.Fatalf("acked axchg head=%v, want ACK 0", resp4)
 	}
-	if len(resp3) < 2 || resp3[1] != "CLOSED" {
-		t.Fatalf("post-ack axchg read=%v, want CLOSED (outbound released)", resp3)
+	if len(resp4) < 2 || resp4[1] != "CLOSED" {
+		t.Fatalf("post-ack axchg read=%v, want CLOSED (outbound released)", resp4[1])
 	}
 }
 
@@ -128,7 +141,7 @@ func decodeAxchgData(rc *reverseConn, resp []string, seq uint64) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	return rc.compressor.Decode(pt)
+	return rc.codec.Load().Decode(pt)
 }
 
 // TestReversePumpHalfCloseKeepsReplyAlive guards the audited half-close data
@@ -162,7 +175,7 @@ func TestReversePumpHalfCloseKeepsReplyAlive(t *testing.T) {
 	// Agent drains it via axchg (pure read): the chunk is retained until
 	// the agent acks it through the a- label.
 	nonce1 := uint64(1)
-	resp := s.proxyAgentExchange(axchgReadArgs(rc.sessionKey, cid, nonce1, 0), time.Now().UTC())
+	resp := s.proxyAgentExchange(axchgReadArgs(rc.sessionKey, cid, nonce1, 0), time.Now().UTC(), nil)
 	if len(resp) < 2 || !strings.HasPrefix(resp[1], "DATA 1") {
 		t.Fatalf("drain axchg=%v, want DATA 1", resp)
 	}
@@ -199,7 +212,7 @@ func TestReversePumpHalfCloseKeepsReplyAlive(t *testing.T) {
 
 // sealAgentChunk seals target→operator bytes the way the real agent does.
 func sealAgentChunk(rc *reverseConn, seq uint64, data []byte) string {
-	ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.compressor.Encode(data))
+	ct := gproxy.SealChunk(rc.aead, gproxy.DirClientToServer, seq, rc.codec.Load().Encode(data))
 	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(ct))
 }
 
